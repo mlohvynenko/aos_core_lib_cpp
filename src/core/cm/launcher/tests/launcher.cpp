@@ -37,6 +37,7 @@
 #include "stubs/nodeinfoproviderstub.hpp"
 #include "stubs/resourcemanagerstub.hpp"
 #include "stubs/senderstub.hpp"
+#include "stubs/statushandlerstub.hpp"
 #include "stubs/storagestatestub.hpp"
 #include "stubs/storagestub.hpp"
 
@@ -152,6 +153,18 @@ protected:
     }
 
 protected:
+    // Runs the instances and returns the statuses the launcher has when the nodes have reported them.
+    Error RunInstances(const Array<RunInstanceRequest>& requests, Array<InstanceStatus>& statuses)
+    {
+        if (auto err = mLauncher.RunInstances(requests); !err.IsNone()) {
+            return err;
+        }
+
+        mInstanceRunner.JoinThreads();
+
+        return mLauncher.GetInstancesStatuses(statuses);
+    }
+
     void AddItem(const std::string& id, const std::string& imageID, const oci::ItemConfig& itemConfig,
         const oci::ImageConfig& imageConfig, const std::string& version = "")
     {
@@ -178,6 +191,7 @@ protected:
     StorageStub                            mStorage;
     storagestate::StorageStateStub         mStorageState;
     SenderStub                             mSender;
+    statushandler::StatusHandlerStub       mStatusHandler;
 
     Launcher mLauncher;
 };
@@ -623,7 +637,7 @@ TEST_F(CMLauncherTest, InstancesWithInvalidImageAreRemovedOnStart)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -669,7 +683,7 @@ TEST_F(CMLauncherTest, InstancesWithOutdatedTTLRemovedOnStart)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -734,7 +748,7 @@ TEST_F(CMLauncherTest, CacheInstances)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -752,7 +766,7 @@ TEST_F(CMLauncherTest, CacheInstances)
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
 
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest1, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest1, *runStatuses).IsNone());
 
     auto instances = std::make_unique<StaticArray<InstanceInfo, cMaxNumInstances>>();
 
@@ -770,7 +784,7 @@ TEST_F(CMLauncherTest, CacheInstances)
 
     runRequest2->PushBack(CreateRunRequest(cService1, cSubject1, 50, 1, "", {}, UpdateItemTypeEnum::eService));
 
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest2, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest2, *runStatuses).IsNone());
 
     EXPECT_TRUE(mStorage.LoadActiveInstances(*instances).IsNone());
     ASSERT_EQ(instances->Size(), 3);
@@ -832,7 +846,7 @@ TEST_F(CMLauncherTest, Components)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -853,7 +867,7 @@ TEST_F(CMLauncherTest, Components)
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
 
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
     ASSERT_TRUE(mLauncher.Stop().IsNone());
 
     // Check sent run requests
@@ -1514,7 +1528,7 @@ TEST_F(CMLauncherTest, Balancing)
         ASSERT_TRUE(mLauncher
                         .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                             mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                            ValidateGID, ValidateUID, mStorage, mSender)
+                            ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                         .IsNone());
 
         InstanceStatusListenerStub instanceStatusListener;
@@ -1528,7 +1542,7 @@ TEST_F(CMLauncherTest, Balancing)
 
         // Run instances
         auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-        ASSERT_TRUE(mLauncher.RunInstances(testItem.mRunRequests, *runStatuses).IsNone());
+        ASSERT_TRUE(RunInstances(testItem.mRunRequests, *runStatuses).IsNone());
 
         ASSERT_EQ(*runStatuses, testItem.mExpectedRunStatus);
 
@@ -1615,7 +1629,7 @@ TEST_F(CMLauncherTest, PlatformFiltering)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -1634,7 +1648,7 @@ TEST_F(CMLauncherTest, PlatformFiltering)
     runRequests->PushBack(CreateRunRequest(cService3, cSubject1, 25, 1));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequests, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequests, *runStatuses).IsNone());
     ASSERT_TRUE(mLauncher.Stop().IsNone());
 
     // Check sent run requests - only service3 should be scheduled
@@ -1699,8 +1713,9 @@ TEST_F(CMLauncherTest, ResendInstancesOnMismatchedNodeStatus)
 
     // First request: send empty statuses (auto-update disabled => empty statuses).
     // After first request is prepared, enable auto-update so the next request sends correct statuses from
-    // startInstances.
-    EXPECT_CALL(mInstanceRunner, OnRunRequest()).Times(2).WillRepeatedly([&]() {
+    // startInstances. Each empty list of the first request may cause a resend, as the launcher doesn't wait for the
+    // node statuses after the request.
+    EXPECT_CALL(mInstanceRunner, OnRunRequest()).Times(AtLeast(2)).WillRepeatedly([&]() {
         mInstanceRunner.SetAutoUpdateStatuses(true);
     });
 
@@ -1708,7 +1723,7 @@ TEST_F(CMLauncherTest, ResendInstancesOnMismatchedNodeStatus)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -1723,7 +1738,7 @@ TEST_F(CMLauncherTest, ResendInstancesOnMismatchedNodeStatus)
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 1));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     // The node statuses received after the first request don't contain the instance: it is resent, and the node
     // reports the correct statuses.
@@ -1777,7 +1792,7 @@ TEST_F(CMLauncherTest, SubjectChanged)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     InstanceStatusListenerStub instanceStatusListener;
@@ -1792,10 +1807,10 @@ TEST_F(CMLauncherTest, SubjectChanged)
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 1));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     // Wait until we receive notification after run instances.
-    ASSERT_TRUE(instanceStatusListener.WaitForNotifyCount(2, 2000ms));
+    ASSERT_TRUE(instanceStatusListener.WaitForNotifyCount(1, 2000ms));
 
     // 2) Change subjects (remove all of them).
     ASSERT_TRUE(mIdentProvider.SetSubjects({}).IsNone());
@@ -1850,7 +1865,7 @@ TEST_F(CMLauncherTest, TestSentInstanceInfo)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -1866,7 +1881,7 @@ TEST_F(CMLauncherTest, TestSentInstanceInfo)
         cService1, cSubject1, 100, 1, ownerID, {}, UpdateItemTypeEnum::eService, version, SubjectTypeEnum::eUser));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     ASSERT_TRUE(instanceStatusListener.WaitForNotifyCount(1, std::chrono::seconds(2)));
 
@@ -1936,7 +1951,7 @@ TEST_F(CMLauncherTest, PersistentComponents)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -1951,7 +1966,7 @@ TEST_F(CMLauncherTest, PersistentComponents)
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 100, 1));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     ASSERT_TRUE(instanceStatusListener.WaitForNotifyCount(1, std::chrono::seconds(2)));
 
@@ -2024,7 +2039,7 @@ TEST_F(CMLauncherTest, SetStatusOnStart)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     InstanceStatusListenerStub instanceStatusListener;
@@ -2091,7 +2106,7 @@ TEST_F(CMLauncherTest, OverrideEnvVars)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     InstanceStatusListenerStub instanceStatusListener;
@@ -2107,7 +2122,7 @@ TEST_F(CMLauncherTest, OverrideEnvVars)
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 1));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     // Wait until we have at least some statuses recorded
     ASSERT_TRUE(instanceStatusListener.WaitForNotifyCount(1, 2s));
@@ -2208,7 +2223,7 @@ TEST_F(CMLauncherTest, MultiNodeInstance)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -2228,7 +2243,7 @@ TEST_F(CMLauncherTest, MultiNodeInstance)
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
 
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     // Check expectations
     auto manifestDigest    = BuildManifestDigest(cComponent1, cImageID1);
@@ -2338,13 +2353,25 @@ TEST_F(CMLauncherTest, RebalancingWithStoredNotScheduledInstances)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     InstanceStatusListenerStub instanceStatusListener;
     mLauncher.SubscribeListener(instanceStatusListener);
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
+
+    // The stored not scheduled instance is reported as unassigned before the nodes are connected and rebalanced.
+    auto unassignedStatuses = mStatusHandler.GetUnassignedStatuses();
+
+    EXPECT_EQ(mStatusHandler.GetNumSetUnassigned(), 1);
+    EXPECT_EQ(unassignedStatuses.size(), 1);
+
+    if (!unassignedStatuses.empty()) {
+        EXPECT_EQ(
+            static_cast<const InstanceIdent&>(unassignedStatuses[0]), CreateInstanceIdent(cService2, cSubject1, 0));
+        EXPECT_TRUE(unassignedStatuses[0].mNodeID.IsEmpty());
+    }
 
     mInstanceRunner.SendInitialStatuses(cNodeIDLocalSM);
     mInstanceRunner.SendInitialStatuses(cNodeIDRemoteSM1);
@@ -2435,7 +2462,7 @@ TEST_F(CMLauncherTest, CpuAlertRebalancingMovesLowerPriorityService)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     InstanceStatusListenerStub instanceStatusListener;
@@ -2453,7 +2480,7 @@ TEST_F(CMLauncherTest, CpuAlertRebalancingMovesLowerPriorityService)
     runRequests->PushBack(CreateRunRequest(cService2, cSubject1, 50, 1));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequests, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequests, *runStatuses).IsNone());
 
     // Both services are expected to be placed on the higher-priority node (localSM) initially,
     // because at this point monitoring reports no load and both services fit there.
@@ -2538,7 +2565,7 @@ TEST_F(CMLauncherTest, ServiceUpdate)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     InstanceStatusListenerStub instanceStatusListener;
@@ -2554,7 +2581,7 @@ TEST_F(CMLauncherTest, ServiceUpdate)
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 2, "", {}, UpdateItemTypeEnum::eService, "1.0.0"));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     ASSERT_TRUE(instanceStatusListener.WaitForNotifyCount(1, 2s));
 
@@ -2570,7 +2597,7 @@ TEST_F(CMLauncherTest, ServiceUpdate)
     runRequest = std::make_unique<StaticArray<RunInstanceRequest, cMaxNumInstances>>();
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 2, "", {}, UpdateItemTypeEnum::eService, "1.0.1"));
 
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     EXPECT_TRUE(instanceStatusListener.WaitForNotifyCount(2, 2s));
 
@@ -2625,7 +2652,7 @@ TEST_F(CMLauncherTest, NodeConnectsAfterInstancesStatuses)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -2637,8 +2664,7 @@ TEST_F(CMLauncherTest, NodeConnectsAfterInstancesStatuses)
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 1, "", {}, UpdateItemTypeEnum::eService, "1.0.0"));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    auto runResult
-        = std::async(std::launch::async, [&]() { return mLauncher.RunInstances(*runRequest, *runStatuses); });
+    auto runResult   = std::async(std::launch::async, [&]() { return mLauncher.RunInstances(*runRequest); });
 
     EXPECT_EQ(runResult.wait_for(100ms), std::future_status::timeout);
 
@@ -2696,7 +2722,7 @@ TEST_F(CMLauncherTest, UnlimitedSharedResource)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -2710,7 +2736,7 @@ TEST_F(CMLauncherTest, UnlimitedSharedResource)
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, cNumInstances));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     // Check every instance is active.
     auto digest = BuildManifestDigest(cService1, cImageID1);
@@ -2760,7 +2786,7 @@ TEST_F(CMLauncherTest, RunInstanceWithUnknownIndexDigest)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -2773,7 +2799,7 @@ TEST_F(CMLauncherTest, RunInstanceWithUnknownIndexDigest)
     (*runRequest)[0].mIndexDigest = "sha256:unknown";
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
     ASSERT_TRUE(mLauncher.Stop().IsNone());
 
     std::map<std::string, InstanceRunnerStub::NodeRunRequest> expectedRunRequests = {{cNodeIDLocalSM, {}}};
@@ -2785,6 +2811,259 @@ TEST_F(CMLauncherTest, RunInstanceWithUnknownIndexDigest)
 
     ASSERT_EQ(*runStatuses, *expectedRunStatus);
     EXPECT_TRUE((*runStatuses)[0].mError.Is(ErrorEnum::eNotFound));
+
+    // The instance isn't scheduled to any node: its status is set as the status of an unassigned instance.
+    const auto unassignedStatuses = mStatusHandler.GetUnassignedStatuses();
+
+    ASSERT_EQ(unassignedStatuses.size(), 1);
+    EXPECT_EQ(unassignedStatuses[0], (*expectedRunStatus)[0]);
+    EXPECT_TRUE(unassignedStatuses[0].mError.Is(ErrorEnum::eNotFound));
+}
+
+TEST_F(CMLauncherTest, FailedRunRequestSetsUnassignedStatuses)
+{
+    mStorageState.Init();
+    mStorageState.SetTotalStateSize(1024);
+    mStorageState.SetTotalStorageSize(1024);
+
+    mNodeInfoProvider.Init();
+    mImageStore.Init();
+    mMonitoringProvider.Init();
+    mResourceManager.Init();
+    mStorage.Init();
+
+    auto nodeInfoLocalSM = CreateNodeInfo(cNodeIDLocalSM, 1000, 1024, {CreateRuntime(cRunnerRunc)}, {});
+    mNodeInfoProvider.AddNodeInfo(cNodeIDLocalSM, nodeInfoLocalSM);
+
+    auto nodeConfig = std::make_unique<NodeConfig>();
+    CreateNodeConfig(*nodeConfig, cNodeIDLocalSM);
+    mResourceManager.SetNodeConfig(cNodeIDLocalSM, cNodeTypeVM, *nodeConfig);
+
+    auto nodeMonitoring = std::make_unique<monitoring::NodeMonitoringData>();
+    CreateNodeMonitoring(*nodeMonitoring, cNodeIDLocalSM, 0.0);
+    mMonitoringProvider.SetAverageMonitoring(cNodeIDLocalSM, *nodeMonitoring);
+
+    auto itemConfig = std::make_unique<oci::ItemConfig>();
+    CreateItemConfig(*itemConfig, {cRunnerRunc});
+    AddItem(cService1, cImageID1, *itemConfig, CreateImageConfig());
+
+    mInstanceRunner.Init(mLauncher, true, aos::InstanceStateEnum::eActive);
+
+    ASSERT_TRUE(mLauncher
+                    .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
+                        mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
+                    .IsNone());
+
+    ASSERT_TRUE(mLauncher.Start().IsNone());
+
+    mInstanceRunner.SendInitialStatuses(cNodeIDLocalSM);
+
+    auto runRequest = std::make_unique<StaticArray<RunInstanceRequest, cMaxNumInstances>>();
+    runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 1));
+
+    // The node fails the run request: the instance scheduled to it is set as a failed unassigned instance.
+    mInstanceRunner.SetRunError(ErrorEnum::eTimeout);
+
+    EXPECT_TRUE(mLauncher.RunInstances(*runRequest).Is(ErrorEnum::eTimeout));
+
+    auto unassignedStatuses = mStatusHandler.GetUnassignedStatuses();
+
+    ASSERT_EQ(unassignedStatuses.size(), 1);
+    EXPECT_EQ(static_cast<const InstanceIdent&>(unassignedStatuses[0]), CreateInstanceIdent(cService1, cSubject1, 0));
+    EXPECT_TRUE(unassignedStatuses[0].mNodeID.IsEmpty());
+    EXPECT_TRUE(unassignedStatuses[0].mRuntimeID.IsEmpty());
+    EXPECT_EQ(unassignedStatuses[0].mState, aos::InstanceStateEnum::eFailed);
+    EXPECT_TRUE(unassignedStatuses[0].mError.Is(ErrorEnum::eTimeout));
+
+    // The node accepts the next run request: the list of unassigned instances is cleared.
+    mInstanceRunner.SetRunError(ErrorEnum::eNone);
+
+    ASSERT_TRUE(mLauncher.RunInstances(*runRequest).IsNone());
+
+    EXPECT_TRUE(mStatusHandler.GetUnassignedStatuses().empty());
+
+    ASSERT_TRUE(mLauncher.Stop().IsNone());
+}
+
+TEST_F(CMLauncherTest, FailedResendKeepsFailedNodesOfBalancing)
+{
+    using namespace std::chrono_literals;
+
+    mStorageState.Init();
+    mStorageState.SetTotalStateSize(1024);
+    mStorageState.SetTotalStorageSize(1024);
+
+    mNodeInfoProvider.Init();
+    mImageStore.Init();
+    mMonitoringProvider.Init();
+    mResourceManager.Init();
+    mStorage.Init();
+
+    for (const auto& nodeID : {cNodeIDLocalSM, cNodeIDRemoteSM1}) {
+        auto nodeInfo = CreateNodeInfo(nodeID, 1000, 1024, {CreateRuntime(cRunnerRunc)}, {});
+        mNodeInfoProvider.AddNodeInfo(nodeID, nodeInfo);
+
+        auto nodeConfig = std::make_unique<NodeConfig>();
+        CreateNodeConfig(*nodeConfig, nodeID);
+        mResourceManager.SetNodeConfig(nodeID, cNodeTypeVM, *nodeConfig);
+
+        auto nodeMonitoring = std::make_unique<monitoring::NodeMonitoringData>();
+        CreateNodeMonitoring(*nodeMonitoring, nodeID, 0.0);
+        mMonitoringProvider.SetAverageMonitoring(nodeID, *nodeMonitoring);
+    }
+
+    auto componentConfig = std::make_unique<oci::ItemConfig>();
+    CreateItemConfig(*componentConfig, {cRunnerRunc});
+    AddItem(cComponent1, cImageID1, *componentConfig, CreateImageConfig());
+
+    mInstanceRunner.Init(mLauncher, true, aos::InstanceStateEnum::eActive);
+
+    ASSERT_TRUE(mLauncher
+                    .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
+                        mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
+                    .IsNone());
+
+    ASSERT_TRUE(mLauncher.Start().IsNone());
+
+    for (const auto& nodeID : {cNodeIDLocalSM, cNodeIDRemoteSM1}) {
+        mInstanceRunner.SendInitialStatuses(nodeID);
+    }
+
+    // The component runs one instance on each node.
+    auto runRequest = std::make_unique<StaticArray<RunInstanceRequest, cMaxNumInstances>>();
+    runRequest->PushBack(CreateRunRequest(cComponent1, cSubject1, 50, 0, "", {}, UpdateItemTypeEnum::eComponent));
+
+    // The local node fails the run request of the balancing.
+    mInstanceRunner.SetNodeRunError(cNodeIDLocalSM, ErrorEnum::eTimeout);
+
+    EXPECT_TRUE(mLauncher.RunInstances(*runRequest).Is(ErrorEnum::eTimeout));
+    EXPECT_EQ(mStatusHandler.GetUnassignedStatuses().size(), 1);
+
+    // The remote node reports the statuses that don't match its instances, and fails the resend.
+    mInstanceRunner.SetNodeRunError(cNodeIDRemoteSM1, ErrorEnum::eFailed);
+
+    // Wait for the statuses the node reports on the previous run requests: the next requests fail and don't report.
+    mInstanceRunner.JoinThreads();
+
+    ASSERT_TRUE(static_cast<InstanceStatusReceiverItf&>(mLauncher)
+                    .OnNodeInstancesStatusesReceived(cNodeIDRemoteSM1, Array<InstanceStatus>())
+                    .IsNone());
+
+    EXPECT_TRUE(mStatusHandler.WaitUnassignedStatuses(
+        [](const std::vector<InstanceStatus>& statuses) { return statuses.size() == 2; }, 2000ms));
+
+    ASSERT_TRUE(mLauncher.Stop().IsNone());
+
+    // The instance of the local node is still failed: the local node hasn't reported its statuses.
+    auto unassignedStatuses = mStatusHandler.GetUnassignedStatuses();
+
+    ASSERT_EQ(unassignedStatuses.size(), 2);
+
+    for (const auto& [instance, err] : std::vector<std::pair<InstanceIdent, ErrorEnum>> {
+             {CreateInstanceIdent(cComponent1, cSubject1, 0, UpdateItemTypeEnum::eComponent), ErrorEnum::eTimeout},
+             {CreateInstanceIdent(cComponent1, cSubject1, 1, UpdateItemTypeEnum::eComponent), ErrorEnum::eFailed}}) {
+        auto it = std::find_if(
+            unassignedStatuses.begin(), unassignedStatuses.end(), [&instance = instance](const InstanceStatus& status) {
+                return static_cast<const InstanceIdent&>(status) == instance;
+            });
+        ASSERT_NE(it, unassignedStatuses.end()) << "instance: " << instance.mInstance;
+
+        EXPECT_EQ(it->mState, aos::InstanceStateEnum::eFailed);
+        EXPECT_TRUE(it->mError.Is(err));
+    }
+}
+
+TEST_F(CMLauncherTest, SuccessfulResendRemovesFailedNode)
+{
+    using namespace std::chrono_literals;
+
+    mStorageState.Init();
+    mStorageState.SetTotalStateSize(1024);
+    mStorageState.SetTotalStorageSize(1024);
+
+    mNodeInfoProvider.Init();
+    mImageStore.Init();
+    mMonitoringProvider.Init();
+    mResourceManager.Init();
+    mStorage.Init();
+
+    for (const auto& nodeID : {cNodeIDLocalSM, cNodeIDRemoteSM1}) {
+        auto nodeInfo = CreateNodeInfo(nodeID, 1000, 1024, {CreateRuntime(cRunnerRunc)}, {});
+        mNodeInfoProvider.AddNodeInfo(nodeID, nodeInfo);
+
+        auto nodeConfig = std::make_unique<NodeConfig>();
+        CreateNodeConfig(*nodeConfig, nodeID);
+        mResourceManager.SetNodeConfig(nodeID, cNodeTypeVM, *nodeConfig);
+
+        auto nodeMonitoring = std::make_unique<monitoring::NodeMonitoringData>();
+        CreateNodeMonitoring(*nodeMonitoring, nodeID, 0.0);
+        mMonitoringProvider.SetAverageMonitoring(nodeID, *nodeMonitoring);
+    }
+
+    auto componentConfig = std::make_unique<oci::ItemConfig>();
+    CreateItemConfig(*componentConfig, {cRunnerRunc});
+    AddItem(cComponent1, cImageID1, *componentConfig, CreateImageConfig());
+
+    mInstanceRunner.Init(mLauncher, true, aos::InstanceStateEnum::eActive);
+
+    ASSERT_TRUE(mLauncher
+                    .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
+                        mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
+                    .IsNone());
+
+    ASSERT_TRUE(mLauncher.Start().IsNone());
+
+    for (const auto& nodeID : {cNodeIDLocalSM, cNodeIDRemoteSM1}) {
+        mInstanceRunner.SendInitialStatuses(nodeID);
+    }
+
+    // The component runs one instance on each node.
+    auto runRequest = std::make_unique<StaticArray<RunInstanceRequest, cMaxNumInstances>>();
+    runRequest->PushBack(CreateRunRequest(cComponent1, cSubject1, 50, 0, "", {}, UpdateItemTypeEnum::eComponent));
+
+    // The local node fails the run request of the balancing.
+    mInstanceRunner.SetNodeRunError(cNodeIDLocalSM, ErrorEnum::eTimeout);
+
+    EXPECT_TRUE(mLauncher.RunInstances(*runRequest).Is(ErrorEnum::eTimeout));
+    EXPECT_EQ(mStatusHandler.GetUnassignedStatuses().size(), 1);
+
+    // The local node recovers and reports the statuses that don't match its instances: the resend succeeds.
+    mInstanceRunner.SetNodeRunError(cNodeIDLocalSM, ErrorEnum::eNone);
+
+    ASSERT_TRUE(static_cast<InstanceStatusReceiverItf&>(mLauncher)
+                    .OnNodeInstancesStatusesReceived(cNodeIDLocalSM, Array<InstanceStatus>())
+                    .IsNone());
+
+    EXPECT_TRUE(mStatusHandler.WaitUnassignedStatuses(
+        [](const std::vector<InstanceStatus>& statuses) { return statuses.empty(); }, 2000ms));
+
+    // The remote node fails the resend.
+    mInstanceRunner.SetNodeRunError(cNodeIDRemoteSM1, ErrorEnum::eFailed);
+
+    // Wait for the statuses the node reports on the previous run requests: the next requests fail and don't report.
+    mInstanceRunner.JoinThreads();
+
+    ASSERT_TRUE(static_cast<InstanceStatusReceiverItf&>(mLauncher)
+                    .OnNodeInstancesStatusesReceived(cNodeIDRemoteSM1, Array<InstanceStatus>())
+                    .IsNone());
+
+    EXPECT_TRUE(mStatusHandler.WaitUnassignedStatuses(
+        [](const std::vector<InstanceStatus>& statuses) { return statuses.size() == 1; }, 2000ms));
+
+    ASSERT_TRUE(mLauncher.Stop().IsNone());
+
+    // Only the instance of the remote node is failed: the local node runs its instance again.
+    auto unassignedStatuses = mStatusHandler.GetUnassignedStatuses();
+
+    ASSERT_EQ(unassignedStatuses.size(), 1);
+
+    EXPECT_EQ(static_cast<const InstanceIdent&>(unassignedStatuses[0]),
+        CreateInstanceIdent(cComponent1, cSubject1, 1, UpdateItemTypeEnum::eComponent));
+    EXPECT_EQ(unassignedStatuses[0].mState, aos::InstanceStateEnum::eFailed);
+    EXPECT_TRUE(unassignedStatuses[0].mError.Is(ErrorEnum::eFailed));
 }
 
 TEST_F(CMLauncherTest, SchedulingErrorIsKeptAfterNodeStopStatus)
@@ -2819,7 +3098,7 @@ TEST_F(CMLauncherTest, SchedulingErrorIsKeptAfterNodeStopStatus)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -2835,7 +3114,7 @@ TEST_F(CMLauncherTest, SchedulingErrorIsKeptAfterNodeStopStatus)
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 1));
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     ASSERT_EQ(runStatuses->Size(), 1);
     EXPECT_EQ((*runStatuses)[0].mState, aos::InstanceStateEnum::eActive);
@@ -2844,7 +3123,7 @@ TEST_F(CMLauncherTest, SchedulingErrorIsKeptAfterNodeStopStatus)
     mImageStore.SetBlobError(
         imagemanager::ImageStoreStub::BuildIndexDigest(cService1, ""), Error(ErrorEnum::eIntegrity, EIO));
 
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
 
     ASSERT_EQ(runStatuses->Size(), 1);
     EXPECT_EQ(static_cast<const InstanceIdent&>((*runStatuses)[0]), instanceIdent);
@@ -2921,7 +3200,7 @@ TEST_F(CMLauncherTest, RunInstanceWithEmptyIndexDigest)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -2934,7 +3213,7 @@ TEST_F(CMLauncherTest, RunInstanceWithEmptyIndexDigest)
     (*runRequest)[0].mIndexDigest = "";
 
     auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequest, *runStatuses).IsNone());
     ASSERT_TRUE(mLauncher.Stop().IsNone());
 
     std::map<std::string, InstanceRunnerStub::NodeRunRequest> expectedRunRequests = {{cNodeIDLocalSM, {}}};
@@ -2990,8 +3269,12 @@ TEST_F(CMLauncherTest, ReusedInstanceUpdatesIndexDigest)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
+
+    InstanceStatusListenerStub instanceStatusListener;
+
+    mLauncher.SubscribeListener(instanceStatusListener);
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
 
@@ -3000,16 +3283,20 @@ TEST_F(CMLauncherTest, ReusedInstanceUpdatesIndexDigest)
     auto runRequest = std::make_unique<StaticArray<RunInstanceRequest, cMaxNumInstances>>();
     runRequest->PushBack(CreateRunRequest(cService1, cSubject1, 50, 1, "", {}, UpdateItemTypeEnum::eService, cVersion));
 
-    auto runStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequest, *runStatuses).IsNone());
-    ASSERT_TRUE(mLauncher.Stop().IsNone());
+    ASSERT_TRUE(mLauncher.RunInstances(*runRequest).IsNone());
 
     auto expectedRunStatus = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
     expectedRunStatus->PushBack(CreateInstanceStatus(CreateInstanceIdent(cService1, cSubject1, 0), cNodeIDLocalSM,
         cRunnerRunc, aos::InstanceStateEnum::eActive, ErrorEnum::eNone, cVersion, false,
         BuildManifestDigest(cService1, cImageID1).CStr()));
 
-    ASSERT_EQ(*runStatuses, *expectedRunStatus);
+    // The stored instance isn't scheduled to any node, so the launcher rebalances on start. The rebalance may run after
+    // the run request and set the instance activating again until the node reports its statuses.
+    EXPECT_TRUE(instanceStatusListener.WaitForStatuses(*expectedRunStatus, std::chrono::seconds(5)));
+
+    ASSERT_TRUE(mLauncher.Stop().IsNone());
+
+    mLauncher.UnsubscribeListener(instanceStatusListener);
 
     auto storedInstances = std::make_unique<StaticArray<InstanceInfo, cMaxNumInstances>>();
     ASSERT_TRUE(mStorage.LoadActiveInstances(*storedInstances).IsNone());
@@ -4224,21 +4511,27 @@ TEST_F(CMLauncherNodeManagerTest, SendInstancesErrors)
 
     EXPECT_CALL(mRunner, RunInstances(_, _)).WillRepeatedly(Return(ErrorEnum::eFailed));
 
-    Mutex             mutex;
-    UniqueLock<Mutex> lock {mutex};
+    StaticArray<NodeRunError, cMaxNumNodes> failedNodes;
 
-    EXPECT_TRUE(mNodeManager->SendScheduledInstances(lock, *active).Is(ErrorEnum::eFailed));
+    EXPECT_TRUE(mNodeManager->SendScheduledInstances(*active, failedNodes).Is(ErrorEnum::eFailed));
+    ASSERT_EQ(failedNodes.Size(), 1);
+    EXPECT_EQ(failedNodes[0].mNodeID, cNodeIDLocalSM);
+    EXPECT_TRUE(failedNodes[0].mError.Is(ErrorEnum::eFailed));
 
     StaticArray<StaticString<cIDLen>, 1> updatedNodes;
 
     // Node is not updated.
     updatedNodes.PushBack(cNodeIDRemoteSM1);
 
-    EXPECT_TRUE(mNodeManager->ResendInstances(lock, updatedNodes, *active, *mInstanceManager).IsNone());
+    EXPECT_TRUE(mNodeManager->ResendInstances(updatedNodes, *active, *mInstanceManager, failedNodes).IsNone());
+    EXPECT_TRUE(failedNodes.IsEmpty());
 
     updatedNodes[0] = cNodeIDLocalSM;
 
-    EXPECT_TRUE(mNodeManager->ResendInstances(lock, updatedNodes, *active, *mInstanceManager).Is(ErrorEnum::eFailed));
+    EXPECT_TRUE(
+        mNodeManager->ResendInstances(updatedNodes, *active, *mInstanceManager, failedNodes).Is(ErrorEnum::eFailed));
+    ASSERT_EQ(failedNodes.Size(), 1);
+    EXPECT_EQ(failedNodes[0].mNodeID, cNodeIDLocalSM);
 }
 
 TEST_F(CMLauncherNodeManagerTest, LoadSMDataForActiveInstances)
@@ -4369,7 +4662,7 @@ protected:
     {
         return mLauncher->Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
             mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider, ValidateGID,
-            ValidateUID, mStorage, mSender);
+            ValidateUID, mStorage, mSender, mStatusHandler);
     }
 
     TestAllocator                                    mAllocator;
@@ -4383,6 +4676,7 @@ protected:
     NiceMock<iamclient::IdentProviderMock>           mIdentProvider;
     FaultyStorageStub                                mStorage;
     SenderStub                                       mSender;
+    statushandler::StatusHandlerStub                 mStatusHandler;
     std::unique_ptr<Launcher>                        mLauncher = std::make_unique<Launcher>();
 };
 
@@ -4499,12 +4793,12 @@ TEST_F(CMLauncherErrorTest, Listeners)
 
     mStorage.mSaveRunRequestsErr = ErrorEnum::eFailed;
 
-    EXPECT_TRUE(mLauncher->RunInstances(*runRequests, *runStatuses).Is(ErrorEnum::eFailed));
+    EXPECT_TRUE(mLauncher->RunInstances(*runRequests).Is(ErrorEnum::eFailed));
 
     // Launcher is not started.
     mStorage.mSaveRunRequestsErr = ErrorEnum::eNone;
 
-    EXPECT_TRUE(mLauncher->RunInstances(*runRequests, *runStatuses).Is(ErrorEnum::eCanceled));
+    EXPECT_TRUE(mLauncher->RunInstances(*runRequests).Is(ErrorEnum::eCanceled));
 
     InstanceStatusReceiverItf& statusReceiver = *mLauncher;
 
@@ -4567,7 +4861,7 @@ TEST_F(CMLauncherTest, RunInstancesFailsOnMonitoringError)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -4579,7 +4873,7 @@ TEST_F(CMLauncherTest, RunInstancesFailsOnMonitoringError)
 
     runRequests->PushBack(CreateRunRequest(cService1, cSubject1));
 
-    EXPECT_TRUE(mLauncher.RunInstances(*runRequests, *runStatuses).Is(ErrorEnum::eNotFound));
+    EXPECT_TRUE(mLauncher.RunInstances(*runRequests).Is(ErrorEnum::eNotFound));
 
     ASSERT_TRUE(mLauncher.Stop().IsNone());
 }
@@ -4640,7 +4934,7 @@ TEST_F(CMLauncherTest, ScheduleErrors)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -4654,7 +4948,7 @@ TEST_F(CMLauncherTest, ScheduleErrors)
         runRequests->PushBack(CreateRunRequest(serviceID, cSubject1));
     }
 
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequests, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequests, *runStatuses).IsNone());
     ASSERT_TRUE(mLauncher.Stop().IsNone());
 
     ASSERT_EQ(runStatuses->Size(), 6);
@@ -4723,7 +5017,7 @@ TEST_F(CMLauncherTest, PolicyRebalancingOnNodeInfoChange)
     ASSERT_TRUE(mLauncher
                     .Init(mAllocator, CreateConfig(), mNodeInfoProvider, mInstanceRunner, mImageStore, mImageStore,
                         mResourceManager, mStorageState, mMonitoringProvider, mAlertsProvider, mIdentProvider,
-                        ValidateGID, ValidateUID, mStorage, mSender)
+                        ValidateGID, ValidateUID, mStorage, mSender, mStatusHandler)
                     .IsNone());
 
     ASSERT_TRUE(mLauncher.Start().IsNone());
@@ -4737,7 +5031,7 @@ TEST_F(CMLauncherTest, PolicyRebalancingOnNodeInfoChange)
         runRequests->PushBack(CreateRunRequest(serviceID, cSubject1));
     }
 
-    ASSERT_TRUE(mLauncher.RunInstances(*runRequests, *runStatuses).IsNone());
+    ASSERT_TRUE(RunInstances(*runRequests, *runStatuses).IsNone());
 
     size_t expectedRunRequests = 0;
 
@@ -5414,54 +5708,19 @@ TEST_F(CMLauncherNodeManagerTest, OverrideEnvVarsErrors)
     active->PushBack(CreateComponent(cComponent1, ""));
     active->PushBack(CreateComponent("component2", ""));
 
-    Mutex             mutex;
-    UniqueLock<Mutex> lock {mutex};
+    StaticArray<NodeRunError, cMaxNumNodes> failedNodes;
 
     mAllocator.Fail(sizeof(EnvVarArray), 0, 2);
-    EXPECT_TRUE(mNodeManager->SendScheduledInstances(lock, *active).Is(ErrorEnum::eNoMemory));
+    EXPECT_TRUE(mNodeManager->SendScheduledInstances(*active, failedNodes).Is(ErrorEnum::eNoMemory));
 
     StaticArray<StaticString<cIDLen>, 1> updatedNodes;
 
     updatedNodes.PushBack(cNodeIDLocalSM);
 
     mAllocator.Fail(sizeof(EnvVarArray));
-    EXPECT_TRUE(mNodeManager->ResendInstances(lock, updatedNodes, *active, *mInstanceManager).Is(ErrorEnum::eNoMemory));
+    EXPECT_TRUE(
+        mNodeManager->ResendInstances(updatedNodes, *active, *mInstanceManager, failedNodes).Is(ErrorEnum::eNoMemory));
 }
-
-TEST_F(CMLauncherNodeManagerTest, UnprovisionedNodeIsNotWaitedForStatus)
-{
-    auto nodeInfo = CreateNodeInfo(cNodeIDLocalSM, 1000, 1024, {CreateRuntime(cRunnerRunc)});
-
-    ASSERT_TRUE(mNodeManager->UpdateNodeInfo(nodeInfo));
-    ASSERT_TRUE(mNodeManager->NotifyNodeStatusReceived(cNodeIDLocalSM).IsNone());
-
-    EXPECT_CALL(mRunner, RunInstances(String(cNodeIDLocalSM), _)).WillOnce(Return(ErrorEnum::eNone));
-
-    auto active = std::make_unique<StaticArray<SharedPtr<Instance>, cMaxNumInstances>>();
-
-    Mutex             mutex;
-    UniqueLock<Mutex> lock {mutex};
-
-    // Node becomes unprovisioned while node manager waits for its status.
-    std::thread thread([&]() {
-        LockGuard<Mutex> threadLock {mutex};
-
-        nodeInfo.mState = NodeStateEnum::eUnprovisioned;
-
-        EXPECT_TRUE(mNodeManager->UpdateNodeInfo(nodeInfo));
-    });
-
-    EXPECT_TRUE(mNodeManager->SendScheduledInstances(lock, *active).IsNone());
-
-    (void)lock.Unlock();
-    thread.join();
-
-    EXPECT_EQ(mNodeManager->FindNode(cNodeIDLocalSM)->GetInfo().mState, NodeStateEnum::eUnprovisioned);
-}
-
-/***********************************************************************************************************************
- * Balancer tests
- **********************************************************************************************************************/
 
 class CMLauncherBalancerTest : public Test {
 protected:
@@ -5543,10 +5802,13 @@ protected:
             return err;
         }
 
-        Mutex             mutex;
-        UniqueLock<Mutex> lock {mutex};
+        if (auto err = mBalancer->BalanceInstances(*instances, rebalancing); !err.IsNone()) {
+            return err;
+        }
 
-        return mBalancer->RunInstances(lock, *instances, rebalancing);
+        StaticArray<NodeRunError, cMaxNumNodes> failedNodes;
+
+        return mNodeManager->SendScheduledInstances(mInstanceManager->GetActiveInstances(), failedNodes);
     }
 
     SharedPtr<Instance> FindInstance(const std::string& itemID)
@@ -5755,7 +6017,7 @@ TEST_F(CMLauncherErrorTest, UpdateStatusesAllocationErrors)
 
     mAllocator.Fail(sizeof(StaticArray<SharedPtr<Instance>, cMaxNumInstances>));
 
-    EXPECT_TRUE(mLauncher->RunInstances(*runRequests, *runStatuses).Is(ErrorEnum::eNoMemory));
+    EXPECT_TRUE(mLauncher->RunInstances(*runRequests).Is(ErrorEnum::eNoMemory));
 
     EXPECT_TRUE(mLauncher->UnsubscribeListener(statusListener).IsNone());
     EXPECT_TRUE(mLauncher->Stop().IsNone());

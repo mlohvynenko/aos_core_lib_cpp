@@ -86,13 +86,6 @@ Error NodeManager::Stop()
 {
     mNodes.Clear();
 
-    // Unlock waiting run requests.
-    mNodesExpectedToSendStatus.Clear();
-
-    if (auto err = mStatusUpdateCondVar.NotifyAll(); !err.IsNone()) {
-        LOG_ERR() << "Can't notify status update" << Log::Field(AOS_ERROR_WRAP(err));
-    }
-
     return ErrorEnum::eNone;
 }
 
@@ -184,18 +177,6 @@ Error NodeManager::NotifyNodeStatusReceived(const String& nodeID)
 
     node->NotifyInstanceStatusReceived();
 
-    if (!node->IsConnected()) {
-        return ErrorEnum::eNone;
-    }
-
-    if (auto it = mNodesExpectedToSendStatus.Find(nodeID); it != mNodesExpectedToSendStatus.end()) {
-        mNodesExpectedToSendStatus.Erase(it);
-
-        if (auto err = mStatusUpdateCondVar.NotifyAll(); !err.IsNone()) {
-            LOG_ERR() << "Can't notify status update" << Log::Field(AOS_ERROR_WRAP(err));
-        }
-    }
-
     return ErrorEnum::eNone;
 }
 
@@ -251,12 +232,16 @@ Error NodeManager::ApplyOverrideEnvVars(const Array<SharedPtr<Instance>>& instan
     return firstErr;
 }
 
-Error NodeManager::SendScheduledInstances(UniqueLock<Mutex>& lock, const Array<SharedPtr<Instance>>& scheduledInstances)
+Error NodeManager::SendScheduledInstances(
+    const Array<SharedPtr<Instance>>& scheduledInstances, Array<NodeRunError>& failedNodes)
 {
-    Error firstErr;
+    failedNodes.Clear();
+
     if (auto err = ApplyOverrideEnvVars(scheduledInstances); !err.IsNone()) {
         return err;
     }
+
+    Error firstErr;
 
     // Send to all connected nodes, including paused ones. Paused nodes are excluded from scheduling,
     // so this results in stopping their currently running instances.
@@ -265,45 +250,30 @@ Error NodeManager::SendScheduledInstances(UniqueLock<Mutex>& lock, const Array<S
             LOG_ERR() << "Can't send instance update" << Log::Field("nodeID", node.GetInfo().mNodeID)
                       << Log::Field(err);
 
+            if (auto pushErr = failedNodes.PushBack({node.GetInfo().mNodeID, err}); !pushErr.IsNone()) {
+                LOG_ERR() << "Can't add failed node" << Log::Field(AOS_ERROR_WRAP(pushErr));
+            }
+
             if (firstErr.IsNone()) {
                 firstErr = err;
             }
         }
     }
 
-    if (!firstErr.IsNone()) {
-        return firstErr;
-    }
-
-    // Wait for node statuses
-    mNodesExpectedToSendStatus.Clear();
-
-    for (const auto& node : FilterConnectedNodes(mNodes)) {
-        if (auto err = ExpectNodeStatuses(node.GetInfo().mNodeID); !err.IsNone()) {
-            return err;
-        }
-    }
-
-    if (auto err
-        = mStatusUpdateCondVar.Wait(lock, cStatusUpdateTimeout, [&]() { return mNodesExpectedToSendStatus.IsEmpty(); });
-        !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
-    }
-
-    mOverrideEnvVarsProcessor->SendStatuses();
-
-    return ErrorEnum::eNone;
+    return firstErr;
 }
 
-Error NodeManager::ResendInstances(UniqueLock<Mutex>& lock, const Array<StaticString<cIDLen>>& updatedNodes,
-    const Array<SharedPtr<Instance>>& activeInstances, InstanceManager& instanceManager, bool forceResend)
+Error NodeManager::ResendInstances(const Array<StaticString<cIDLen>>& updatedNodes,
+    const Array<SharedPtr<Instance>>& activeInstances, InstanceManager& instanceManager,
+    Array<NodeRunError>& failedNodes, bool forceResend)
 {
-    Error firstErr;
+    failedNodes.Clear();
+
     if (auto err = ApplyOverrideEnvVars(activeInstances); !err.IsNone()) {
         return err;
     }
 
-    mNodesExpectedToSendStatus.Clear();
+    Error firstErr;
 
     // Include paused connected nodes so running instances can still be stopped on resend.
     for (auto& node : FilterConnectedNodes(mNodes)) {
@@ -311,49 +281,27 @@ Error NodeManager::ResendInstances(UniqueLock<Mutex>& lock, const Array<StaticSt
             continue;
         }
 
-        auto [isRequestSent, sendErr]
+        if (auto [_, sendErr]
             = node.ResendInstances(activeInstances, instanceManager.GetRunningInstances(), forceResend);
-        if (!sendErr.IsNone()) {
+            !sendErr.IsNone()) {
             LOG_ERR() << "Can't send instance update" << Log::Field("nodeID", node.GetInfo().mNodeID)
                       << Log::Field(sendErr);
+
+            if (auto pushErr = failedNodes.PushBack({node.GetInfo().mNodeID, sendErr}); !pushErr.IsNone()) {
+                LOG_ERR() << "Can't add failed node" << Log::Field(AOS_ERROR_WRAP(pushErr));
+            }
 
             if (firstErr.IsNone()) {
                 firstErr = sendErr;
             }
         }
-
-        if (isRequestSent) {
-            if (auto err = ExpectNodeStatuses(node.GetInfo().mNodeID); !err.IsNone() && firstErr.IsNone()) {
-                firstErr = err;
-            }
-        }
     }
 
-    if (!firstErr.IsNone()) {
-        return firstErr;
-    }
-
-    if (auto err
-        = mStatusUpdateCondVar.Wait(lock, cStatusUpdateTimeout, [&]() { return mNodesExpectedToSendStatus.IsEmpty(); });
-        !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
-    }
-
-    mOverrideEnvVarsProcessor->SendStatuses();
-
-    return ErrorEnum::eNone;
+    return firstErr;
 }
 
 bool NodeManager::UpdateNodeInfo(const UnitNodeInfo& info)
 {
-    // Don't wait for instanse status for unprovisioned nodes(offline/online doesnt matter)
-    if (info.mState != NodeStateEnum::eProvisioned && info.mState != NodeStateEnum::ePaused
-        && mNodesExpectedToSendStatus.Remove(info.mNodeID) != 0) {
-        if (auto err = mStatusUpdateCondVar.NotifyAll(); !err.IsNone()) {
-            LOG_ERR() << "Can't notify status update" << Log::Field(AOS_ERROR_WRAP(err));
-        }
-    }
-
     auto* node = FindNode(info.mNodeID);
     if (node != nullptr) {
         return node->UpdateInfo(info);
@@ -374,17 +322,6 @@ bool NodeManager::UpdateNodeInfo(const UnitNodeInfo& info)
 /***********************************************************************************************************************
  * Private
  **********************************************************************************************************************/
-
-Error NodeManager::ExpectNodeStatuses(const String& nodeID)
-{
-    for (size_t i = 0; i < cNumStatusesPerRun; ++i) {
-        if (auto err = mNodesExpectedToSendStatus.PushBack(nodeID); !err.IsNone()) {
-            return AOS_ERROR_WRAP(err);
-        }
-    }
-
-    return ErrorEnum::eNone;
-}
 
 Error NodeManager::FindImageDescriptor(const String& indexDigest, const String& manifestDigest,
     ImageInfoProvider& imageInfoProvider, oci::IndexContentDescriptor& imageDescriptor)

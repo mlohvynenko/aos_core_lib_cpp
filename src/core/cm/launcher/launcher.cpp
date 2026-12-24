@@ -39,7 +39,8 @@ Error Launcher::Init(AllocatorItf& allocator, const Config& config,
     unitconfig::NodeConfigProviderItf& nodeConfigProvider, storagestate::StorageStateItf& storageState,
     MonitoringProviderItf& monitorProvider, alerts::AlertsProviderItf& alertsProvider,
     iamclient::IdentProviderItf& identProvider, IdentifierPoolValidator gidValidator,
-    IdentifierPoolValidator uidValidator, StorageItf& storage, SenderItf& sender)
+    IdentifierPoolValidator uidValidator, StorageItf& storage, SenderItf& sender,
+    statushandler::HandlerItf& statusHandler)
 {
     LOG_DBG() << "Init Launcher";
 
@@ -54,6 +55,7 @@ Error Launcher::Init(AllocatorItf& allocator, const Config& config,
     mAlertsProvider     = &alertsProvider;
     mIdentProvider      = &identProvider;
     mSender             = &sender;
+    mStatusHandler      = &statusHandler;
 
     auto err = mInstanceManager.Init(
         allocator, config, itemInfoProvider, storageState, ociSpec, gidValidator, uidValidator, storage);
@@ -150,6 +152,14 @@ Error Launcher::Start()
     mNewSubjects.SetValue(*subjects); // Check subjects after startup.
 
     UpdateInstanceStatuses();
+
+    // The stored instances that are not scheduled to any node are reported as unassigned until the first balancing.
+    mFailedNodes.Clear();
+
+    if (auto err = SetUnassignedInstancesStatuses(); !err.IsNone()) {
+        LOG_ERR() << "Can't set unassigned instances statuses" << Log::Field(err);
+    }
+
     ProcessNotScheduledInstances();
 
     if (auto err = mWorkerThread.Run([this](void*) { ProcessUpdate(); }); !err.IsNone()) {
@@ -217,7 +227,7 @@ Error Launcher::Stop()
     return ErrorEnum::eNone;
 }
 
-Error Launcher::RunInstances(const Array<RunInstanceRequest>& requests, Array<InstanceStatus>& statuses)
+Error Launcher::RunInstances(const Array<RunInstanceRequest>& requests)
 {
     auto notifyStatuses = DeferRelease([this]() { NotifyInstancesStatusesChanged(); });
 
@@ -252,11 +262,7 @@ Error Launcher::RunInstances(const Array<RunInstanceRequest>& requests, Array<In
         return AOS_ERROR_WRAP(ErrorEnum::eCanceled);
     }
 
-    if (auto err = BalanceInstances(updateLock, false); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
-    }
-
-    if (auto err = statuses.Assign(mInstanceStatuses); !err.IsNone()) {
+    if (auto err = BalanceInstances(false); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
@@ -429,24 +435,7 @@ void Launcher::NotifyInstancesStatusesChanged()
     }
 }
 
-void Launcher::FailActivatingInstances()
-{
-    for (const auto& instance : mInstanceManager.GetActiveInstances()) {
-        if (instance->GetStatus().mState == aos::InstanceStateEnum::eActivating
-            && instance->GetStatus().mType != UpdateItemTypeEnum::eComponent) {
-            const auto& instanceInfo = instance->GetInfo();
-
-            // Keep node ID, because instance still scheduled, but node didn't send activating status.
-            LOG_ERR() << "Instance failed to activate" << Log::Field("instance", instanceInfo.mInstanceIdent)
-                      << Log::Field("runtimeID", instanceInfo.mRuntimeID)
-                      << Log::Field("manifestDigest", instanceInfo.mManifestDigest);
-
-            instance->SetError(AOS_ERROR_WRAP(ErrorEnum::eTimeout), false);
-        }
-    }
-}
-
-Error Launcher::BalanceInstances(UniqueLock<Mutex>& lock, bool rebalance)
+Error Launcher::BalanceInstances(bool rebalance)
 {
     LOG_DBG() << "Balance instances" << Log::Field("rebalance", rebalance);
 
@@ -458,13 +447,122 @@ Error Launcher::BalanceInstances(UniqueLock<Mutex>& lock, bool rebalance)
 
     mRunRequestsLoader.CreateInstances(mNodeManager.GetNodes(), *instances);
 
-    auto runErr = mBalancer.RunInstances(lock, *instances, rebalance);
+    if (auto err = mBalancer.BalanceInstances(*instances, rebalance); !err.IsNone()) {
+        UpdateInstanceStatuses();
 
-    FailActivatingInstances();
+        return AOS_ERROR_WRAP(err);
+    }
+
+    auto err = SendScheduledInstances();
+
     UpdateInstanceStatuses();
 
-    if (!runErr.IsNone()) {
-        return AOS_ERROR_WRAP(runErr);
+    if (!err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    return ErrorEnum::eNone;
+}
+
+Error Launcher::SendScheduledInstances()
+{
+    // The unassigned instances of the previous balancing are replaced even if there are no unassigned instances now.
+    mFailedNodes.Clear();
+
+    if (auto err = SetUnassignedInstancesStatuses(); !err.IsNone()) {
+        LOG_ERR() << "Can't set unassigned instances statuses" << Log::Field(err);
+    }
+
+    // The nodes report the statuses of the instances scheduled to them before they accept the run request.
+    auto runErr = mNodeManager.SendScheduledInstances(mInstanceManager.GetActiveInstances(), mFailedNodes);
+
+    // The failed nodes don't report the statuses of the instances scheduled to them.
+    if (!mFailedNodes.IsEmpty()) {
+        if (auto err = SetUnassignedInstancesStatuses(); !err.IsNone()) {
+            LOG_ERR() << "Can't set unassigned instances statuses" << Log::Field(err);
+        }
+    }
+
+    return runErr;
+}
+
+bool Launcher::UpdateFailedNodes(const Array<StaticString<cIDLen>>& resentNodes, const Array<NodeRunError>& failedNodes)
+{
+    // The connected nodes resent without an error run their scheduled instances and report the statuses again.
+    auto isResent = [this, &resentNodes, &failedNodes](const NodeRunError& node) {
+        if (!resentNodes.Contains(node.mNodeID)
+            || failedNodes.ContainsIf([&node](const NodeRunError& failed) { return failed.mNodeID == node.mNodeID; })) {
+            return false;
+        }
+
+        return mNodeManager.GetNodes().ContainsIf([&node](const Node& updatedNode) {
+            return updatedNode.GetInfo().mNodeID == node.mNodeID && updatedNode.IsConnected();
+        });
+    };
+
+    bool changed = mFailedNodes.RemoveIf(isResent) != 0;
+
+    for (const auto& failedNode : failedNodes) {
+        changed = true;
+
+        if (auto it = mFailedNodes.FindIf(
+                [&failedNode](const NodeRunError& node) { return node.mNodeID == failedNode.mNodeID; });
+            it != mFailedNodes.end()) {
+            it->mError = failedNode.mError;
+
+            continue;
+        }
+
+        if (auto err = mFailedNodes.PushBack(failedNode); !err.IsNone()) {
+            LOG_ERR() << "Can't add failed node" << Log::Field("nodeID", failedNode.mNodeID)
+                      << Log::Field(AOS_ERROR_WRAP(err));
+        }
+    }
+
+    return changed;
+}
+
+Error Launcher::SetUnassignedInstancesStatuses()
+{
+    auto statuses = MakeUnique<StaticArray<InstanceStatus, cMaxNumInstances>>(mAllocator);
+    if (!statuses) {
+        return AOS_ERROR_WRAP(ErrorEnum::eNoMemory);
+    }
+
+    for (const auto& instance : mInstanceManager.GetActiveInstances()) {
+        const auto& nodeID = instance->GetInfo().mNodeID;
+
+        if (nodeID.IsEmpty()) {
+            if (auto err = statuses->PushBack(instance->GetStatus()); !err.IsNone()) {
+                return AOS_ERROR_WRAP(err);
+            }
+
+            statuses->Back().mNodeID = "";
+
+            continue;
+        }
+
+        auto failedNode = mFailedNodes.FindIf([&nodeID](const NodeRunError& node) { return node.mNodeID == nodeID; });
+        if (failedNode == mFailedNodes.end()) {
+            continue;
+        }
+
+        if (auto err = statuses->PushBack(instance->GetStatus()); !err.IsNone()) {
+            return AOS_ERROR_WRAP(err);
+        }
+
+        auto& status = statuses->Back();
+
+        status.mNodeID    = "";
+        status.mRuntimeID = "";
+        status.mState     = aos::InstanceStateEnum::eFailed;
+        status.mError     = failedNode->mError;
+    }
+
+    LOG_DBG() << "Set unassigned instances statuses" << Log::Field("count", statuses->Size());
+
+    if (auto err = mStatusHandler->SetUnassignedInstancesStatuses(*statuses); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
     }
 
     return ErrorEnum::eNone;
@@ -490,13 +588,13 @@ void Launcher::ProcessUpdate()
         bool forceResend = ProcessOverrideEnvVarsChange();
 
         // Resend instances.
-        ResendUpdatedNodesInstances(updateLock, doRebalance, forceResend);
+        ResendUpdatedNodesInstances(doRebalance, forceResend);
 
         // Rebalance.
         if (doRebalance) {
             mForceRebalance = false;
 
-            if (auto err = BalanceInstances(updateLock, true); !err.IsNone()) {
+            if (auto err = BalanceInstances(true); !err.IsNone()) {
                 LOG_ERR() << "Rebalancing failed" << Log::Field(AOS_ERROR_WRAP(err));
             }
         }
@@ -568,17 +666,33 @@ bool Launcher::ProcessOverrideEnvVarsChange()
     return true;
 }
 
-void Launcher::ResendUpdatedNodesInstances(UniqueLock<Mutex>& lock, bool doRebalance, bool forceResend)
+void Launcher::ResendUpdatedNodesInstances(bool doRebalance, bool forceResend)
 {
     if (mUpdatedNodes.IsEmpty()) {
         return;
     }
 
     if (!doRebalance) {
-        if (auto err = mNodeManager.ResendInstances(
-                lock, mUpdatedNodes, mInstanceManager.GetActiveInstances(), mInstanceManager, forceResend);
-            !err.IsNone()) {
+        auto failedNodes = MakeUnique<StaticArray<NodeRunError, cMaxNumNodes>>(mAllocator);
+        if (!failedNodes) {
+            LOG_ERR() << "Failed to resend instances" << Log::Field(AOS_ERROR_WRAP(ErrorEnum::eNoMemory));
+
+            return;
+        }
+
+        auto err = mNodeManager.ResendInstances(
+            mUpdatedNodes, mInstanceManager.GetActiveInstances(), mInstanceManager, *failedNodes, forceResend);
+        if (!err.IsNone()) {
             LOG_ERR() << "Failed to resend instances" << Log::Field(AOS_ERROR_WRAP(err));
+        }
+
+        // The failed nodes don't report the statuses of the instances scheduled to them. The nodes failed since the
+        // last balancing are kept until they are resent successfully. If the resend fails before sending to any node,
+        // the failed nodes are kept as they are.
+        if ((err.IsNone() || !failedNodes->IsEmpty()) && UpdateFailedNodes(mUpdatedNodes, *failedNodes)) {
+            if (auto setErr = SetUnassignedInstancesStatuses(); !setErr.IsNone()) {
+                LOG_ERR() << "Can't set unassigned instances statuses" << Log::Field(setErr);
+            }
         }
     } else {
         LOG_DBG() << "Rebalancing will be performed, skip resending instances";
@@ -672,6 +786,8 @@ Error Launcher::OnNodeInstancesStatusesReceived(const String& nodeID, const Arra
     if (!firstErr.IsNone()) {
         return firstErr;
     }
+
+    mOverrideEnvVarsProcessor.SendStatuses();
 
     UpdateInstanceStatuses();
 

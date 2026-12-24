@@ -17,7 +17,7 @@ namespace aos::cm::updatemanager {
 Error UnitStatusHandler::Init(AllocatorItf& allocator, const Config& config, iamclient::IdentProviderItf& identProvider,
     unitconfig::UnitConfigItf& unitConfig, nodeinfoprovider::NodeInfoProviderItf& nodeInfoProvider,
     common::imagemanager::ItemStatusProviderItf& itemStatusProvider,
-    instancestatusprovider::ProviderItf& instanceStatusProvider, cloudconnection::CloudConnectionItf& cloudConnection,
+    aos::statushandler::ProviderItf& instanceStatusProvider, cloudconnection::CloudConnectionItf& cloudConnection,
     SenderItf& sender)
 {
     mAllocator              = &allocator;
@@ -37,28 +37,20 @@ Error UnitStatusHandler::Init(AllocatorItf& allocator, const Config& config, iam
 
 Error UnitStatusHandler::Start()
 {
-    LockGuard lock {mMutex};
-
     LOG_DBG() << "Start unit status handler";
 
-    if (auto err = mNodeInfoProvider->SubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
-    }
-
-    if (auto err = mItemStatusProvider->SubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
-    }
-
+    // The status provider calls the listeners under its subscription lock, and the listener takes mMutex: subscribe
+    // without holding mMutex.
     if (auto err = mInstanceStatusProvider->SubscribeListener(*this); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
-    if (auto err = mIdentProvider->SubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
-    }
+    if (auto err = SubscribeListeners(); !err.IsNone()) {
+        if (auto unsubscribeErr = mInstanceStatusProvider->UnsubscribeListener(*this); !unsubscribeErr.IsNone()) {
+            LOG_ERR() << "Failed to unsubscribe instance status listener" << Log::Field(unsubscribeErr);
+        }
 
-    if (auto err = mCloudConnection->SubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
+        return err;
     }
 
     return ErrorEnum::eNone;
@@ -66,31 +58,35 @@ Error UnitStatusHandler::Start()
 
 Error UnitStatusHandler::Stop()
 {
-    LockGuard lock {mMutex};
-
     LOG_DBG() << "Stop unit status handler";
 
-    if (auto err = mNodeInfoProvider->UnsubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
+    Error err;
+
+    // Unsubscribe all listeners even if one of them fails, and return the first error.
+    if (auto unsubscribeErr = mInstanceStatusProvider->UnsubscribeListener(*this); !unsubscribeErr.IsNone()) {
+        err = AOS_ERROR_WRAP(unsubscribeErr);
     }
 
-    if (auto err = mItemStatusProvider->UnsubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
+    LockGuard lock {mMutex};
+
+    if (auto unsubscribeErr = mNodeInfoProvider->UnsubscribeListener(*this); !unsubscribeErr.IsNone() && err.IsNone()) {
+        err = AOS_ERROR_WRAP(unsubscribeErr);
     }
 
-    if (auto err = mInstanceStatusProvider->UnsubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
+    if (auto unsubscribeErr = mItemStatusProvider->UnsubscribeListener(*this);
+        !unsubscribeErr.IsNone() && err.IsNone()) {
+        err = AOS_ERROR_WRAP(unsubscribeErr);
     }
 
-    if (auto err = mIdentProvider->UnsubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
+    if (auto unsubscribeErr = mIdentProvider->UnsubscribeListener(*this); !unsubscribeErr.IsNone() && err.IsNone()) {
+        err = AOS_ERROR_WRAP(unsubscribeErr);
     }
 
-    if (auto err = mCloudConnection->UnsubscribeListener(*this); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
+    if (auto unsubscribeErr = mCloudConnection->UnsubscribeListener(*this); !unsubscribeErr.IsNone() && err.IsNone()) {
+        err = AOS_ERROR_WRAP(unsubscribeErr);
     }
 
-    return ErrorEnum::eNone;
+    return err;
 }
 
 Error UnitStatusHandler::SendFullUnitStatus()
@@ -200,6 +196,29 @@ Error UnitStatusHandler::SetUpdateNodeStatus(const String& nodeID, const Error& 
  * Private
  **********************************************************************************************************************/
 
+Error UnitStatusHandler::SubscribeListeners()
+{
+    LockGuard lock {mMutex};
+
+    if (auto err = mNodeInfoProvider->SubscribeListener(*this); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    if (auto err = mItemStatusProvider->SubscribeListener(*this); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    if (auto err = mIdentProvider->SubscribeListener(*this); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    if (auto err = mCloudConnection->SubscribeListener(*this); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    return ErrorEnum::eNone;
+}
+
 void UnitStatusHandler::OnNodeInfoChanged(const UnitNodeInfo& info)
 {
     LockGuard lock {mMutex};
@@ -277,18 +296,16 @@ void UnitStatusHandler::OnItemRemovedFromCache(const String& id, const String& v
     (void)version;
 }
 
-void UnitStatusHandler::OnInstancesStatusesChanged(const Array<InstanceStatus>& statuses)
+void UnitStatusHandler::OnInstanceStatusChanged(const InstanceStatus& status)
 {
     LockGuard lock {mMutex};
 
-    for (const auto& status : statuses) {
-        LOG_DBG() << "Instance status changed" << Log::Field("instance", static_cast<const InstanceIdent&>(status))
-                  << Log::Field("version", status.mVersion) << Log::Field("nodeID", status.mNodeID)
-                  << Log::Field("runtimeID", status.mRuntimeID) << Log::Field("manifestDigest", status.mManifestDigest)
-                  << Log::Field("state", status.mState) << Log::Field(status.mError);
-    }
+    LOG_DBG() << "Instance status changed" << Log::Field("instance", static_cast<const InstanceIdent&>(status))
+              << Log::Field("version", status.mVersion) << Log::Field("nodeID", status.mNodeID)
+              << Log::Field("runtimeID", status.mRuntimeID) << Log::Field("manifestDigest", status.mManifestDigest)
+              << Log::Field("state", status.mState) << Log::Field(status.mError);
 
-    if (!mCloudConnected || mIsStatusProcessing || statuses.IsEmpty()) {
+    if (!mCloudConnected || mIsStatusProcessing) {
         return;
     }
 
@@ -296,42 +313,39 @@ void UnitStatusHandler::OnInstancesStatusesChanged(const Array<InstanceStatus>& 
         mUnitStatus.mInstances.EmplaceValue();
     }
 
-    for (const auto& status : statuses) {
-        auto itemIt = mUnitStatus.mInstances->FindIf([&status](const UnitInstancesStatuses& instanceStatuses) {
-            return instanceStatuses.mItemID == status.mItemID && instanceStatuses.mSubjectID == status.mSubjectID
-                && instanceStatuses.mVersion == status.mVersion;
-        });
-        if (itemIt == mUnitStatus.mInstances->end()) {
-            if (auto err = mUnitStatus.mInstances->EmplaceBack(
-                    status.mItemID, status.mType, status.mSubjectID, status.mVersion, status.mPersistent);
-                !err.IsNone()) {
-                LOG_ERR() << "Failed to emplace instances statuses" << Log::Field(err);
-                return;
-            }
-
-            itemIt = &mUnitStatus.mInstances->Back();
+    auto itemIt = mUnitStatus.mInstances->FindIf([&status](const UnitInstancesStatuses& instanceStatuses) {
+        return instanceStatuses.mItemID == status.mItemID && instanceStatuses.mSubjectID == status.mSubjectID
+            && instanceStatuses.mVersion == status.mVersion;
+    });
+    if (itemIt == mUnitStatus.mInstances->end()) {
+        if (auto err = mUnitStatus.mInstances->EmplaceBack(
+                status.mItemID, status.mType, status.mSubjectID, status.mVersion, status.mPersistent);
+            !err.IsNone()) {
+            LOG_ERR() << "Failed to emplace instances statuses" << Log::Field(err);
+            return;
         }
 
-        auto instanceIt = itemIt->mInstances.FindIf([&status](const UnitInstanceStatus* instanceStatus) {
-            return instanceStatus->mInstance == status.mInstance;
-        });
-        if (instanceIt == itemIt->mInstances.end()) {
-            if (auto err = mUnitInstancesStatuses.EmplaceBack(); !err.IsNone()) {
-                LOG_ERR() << "Failed to emplace instance status" << Log::Field(err);
-                return;
-            }
-
-            if (auto err = itemIt->mInstances.PushBack(&mUnitInstancesStatuses.Back()); !err.IsNone()) {
-                LOG_ERR() << "Failed to push instance status pointer" << Log::Field(err);
-                return;
-            }
-
-            instanceIt = &itemIt->mInstances.Back();
-        }
-
-        static_cast<InstanceStatusData&>(**instanceIt) = static_cast<const InstanceStatusData&>(status);
-        (*instanceIt)->mInstance                       = status.mInstance;
+        itemIt = &mUnitStatus.mInstances->Back();
     }
+
+    auto instanceIt = itemIt->mInstances.FindIf(
+        [&status](const UnitInstanceStatus* instanceStatus) { return instanceStatus->mInstance == status.mInstance; });
+    if (instanceIt == itemIt->mInstances.end()) {
+        if (auto err = mUnitInstancesStatuses.EmplaceBack(); !err.IsNone()) {
+            LOG_ERR() << "Failed to emplace instance status" << Log::Field(err);
+            return;
+        }
+
+        if (auto err = itemIt->mInstances.PushBack(&mUnitInstancesStatuses.Back()); !err.IsNone()) {
+            LOG_ERR() << "Failed to push instance status pointer" << Log::Field(err);
+            return;
+        }
+
+        instanceIt = &itemIt->mInstances.Back();
+    }
+
+    static_cast<InstanceStatusData&>(**instanceIt) = static_cast<const InstanceStatusData&>(status);
+    (*instanceIt)->mInstance                       = status.mInstance;
 
     StartTimer();
 }
@@ -484,7 +498,7 @@ Error UnitStatusHandler::SetInstancesStatus()
         return AOS_ERROR_WRAP(ErrorEnum::eNoMemory);
     }
 
-    if (auto err = mInstanceStatusProvider->GetInstancesStatuses(*instancesStatuses); !err.IsNone()) {
+    if (auto err = mInstanceStatusProvider->GetAllInstancesStatuses(*instancesStatuses); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 

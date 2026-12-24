@@ -37,6 +37,8 @@ public:
      * @param imageManager image manager.
      * @param itemStatusProvider item status provider.
      * @param launcher launcher interface.
+     * @param launcherStatusProvider launcher instances status provider.
+     * @param statusProvider instances status provider.
      * @param cloudConnection cloud connection.
      * @param sender unit status sender.
      * @param storage storage interface.
@@ -46,6 +48,7 @@ public:
         iamclient::NodeHandlerItf& nodeHandler, unitconfig::UnitConfigItf& unitConfig,
         nodeinfoprovider::NodeInfoProviderItf& nodeInfoProvider, imagemanager::ImageManagerItf& imageManager,
         common::imagemanager::ItemStatusProviderItf& itemStatusProvider, launcher::LauncherItf& launcher,
+        instancestatusprovider::ProviderItf& launcherStatusProvider, aos::statushandler::ProviderItf& statusProvider,
         cloudconnection::CloudConnectionItf& cloudConnection, SenderItf& sender, StorageItf& storage);
 
     /**

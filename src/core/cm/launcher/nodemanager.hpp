@@ -23,6 +23,14 @@ namespace aos::cm::launcher {
  */
 
 /**
+ * Error of the run instances request sent to a node.
+ */
+struct NodeRunError {
+    StaticString<cIDLen> mNodeID;
+    Error                mError;
+};
+
+/**
  * Auxiliary to communicate with nodes on the unit.
  */
 class NodeManager {
@@ -119,30 +127,30 @@ public:
     Array<Node>& GetNodes();
 
     /**
-     * Sends scheduled instances to nodes and waits for instance statuses from them.
+     * Sends scheduled instances to all connected nodes.
      *
-     * @param lock mutex lock.
      * @param scheduledInstances scheduled instances.
+     * @param[out] failedNodes nodes that failed the run request.
      * @return Error.
      */
-    Error SendScheduledInstances(UniqueLock<Mutex>& lock, const Array<SharedPtr<Instance>>& scheduledInstances);
+    Error SendScheduledInstances(
+        const Array<SharedPtr<Instance>>& scheduledInstances, Array<NodeRunError>& failedNodes);
 
     /**
-     * Resends instances to nodes and waits for instance statuses from them.
+     * Resends instances to the updated nodes.
      *
-     * @param lock mutex lock.
      * @param updatedNodes updated nodes.
      * @param activeInstances active instances.
      * @param instanceManager instance manager.
+     * @param[out] failedNodes nodes that failed the run request.
      * @param forceResend resend instances even if they don't differ.
      * @return Error.
      */
-    Error ResendInstances(UniqueLock<Mutex>& lock, const Array<StaticString<cIDLen>>& updatedNodes,
-        const Array<SharedPtr<Instance>>& activeInstances, InstanceManager& instanceManager, bool forceResend = false);
+    Error ResendInstances(const Array<StaticString<cIDLen>>& updatedNodes,
+        const Array<SharedPtr<Instance>>& activeInstances, InstanceManager& instanceManager,
+        Array<NodeRunError>& failedNodes, bool forceResend = false);
 
 private:
-    static constexpr auto cStatusUpdateTimeout = Time::cMinutes * 10;
-
     Error FindImageDescriptor(const String& indexDigest, const String& manifestDigest,
         ImageInfoProvider& imageInfoProvider, oci::IndexContentDescriptor& imageDescriptor);
 
@@ -156,15 +164,6 @@ private:
     AllocatorItf* mAllocator {};
 
     StaticArray<Node, cMaxNumNodes> mNodes;
-
-    // On each run request, the node sends its new statuses before the response and its final statuses when the
-    // launch is finished. The launch is finished on the node when both are received.
-    static constexpr auto cNumStatusesPerRun = 2;
-
-    Error ExpectNodeStatuses(const String& nodeID);
-
-    StaticArray<StaticString<cIDLen>, cMaxNumNodes * cNumStatusesPerRun> mNodesExpectedToSendStatus;
-    ConditionalVariable                                                  mStatusUpdateCondVar;
 };
 
 /** @}*/

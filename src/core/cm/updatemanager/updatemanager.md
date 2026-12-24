@@ -9,7 +9,12 @@ It implements the following interfaces:
 
 It requires the following interfaces:
 
-* [aos::cm::updatemanager::SenderItf](itf/sender.hpp) - sends unit status message to Aos cloud.
+* [aos::cm::updatemanager::SenderItf](itf/sender.hpp) - sends unit status message to Aos cloud;
+* [aos::cm::launcher::LauncherItf](../launcher/itf/launcher.hpp) - runs the desired instances;
+* [aos::instancestatusprovider::ProviderItf](../../common/instancestatusprovider/itf/instancestatusprovider.hpp) -
+  provides the instances scheduled by the CM launcher;
+* [aos::statushandler::ProviderItf](../../common/statushandler/itf/statushandler.hpp) - provides the instances
+  statuses of the unit.
 
 ```mermaid
 classDiagram
@@ -28,6 +33,36 @@ classDiagram
 
     UpdateManager ..> SenderItf
 ```
+
+## Instances statuses
+
+The instances statuses are taken from the status handler, which is updated by the nodes and the CM launcher. The update
+manager subscribes to the status handler: the unit status is updated on each instance status change, and the changes
+wake up the update waiting for the active instances.
+
+When the launcher returns from `RunInstances`, the status handler contains the statuses of all instances. The update
+waits until no instance is in the `eActivating` state. If some instances are still activating after `mWaitActiveTimeout`
+of the config (10 minutes by default), the update considers them failed with the `eTimeout` error, see
+[Items recovery](#items-recovery). Component instances are not failed by the timeout: they are activated by their
+runtimes, which may take longer, for example to reboot the node. The listeners are not notified when an instance is
+removed from all lists, for example when its node is disconnected, so the statuses are also re-read every 10 seconds,
+and are re-read before the instances are considered failed.
+
+The status handler removes the statuses of a disconnected node, for example while the node reboots to activate a
+component. Before the waiting is finished, the instances that the status handler doesn't have are taken from the CM
+launcher, which keeps the last known statuses of this node. So the update waits until the node reports the activation
+result.
+
+A new desired status cancels the update waiting for the instances: the waiting is interrupted without failing the items,
+and the update of the new desired status is started.
+
+The status handler calls the listeners with its update lock held, and the launcher and the node info provider call the
+status handler with their own locks held. So the listener only sets the events under a separate lock, which is never
+held while other modules are called.
+
+Whether the desired instances require an update is checked against the instances of the CM launcher. The status handler
+removes the statuses of a disconnected node, while the launcher keeps the instances scheduled to this node. Otherwise,
+each desired status would run the instances while any node is disconnected.
 
 ## Items recovery
 

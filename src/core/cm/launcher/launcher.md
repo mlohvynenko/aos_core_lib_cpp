@@ -13,7 +13,7 @@ It implements the following interfaces:
 - [aos::cm::launcher::InstanceStatusReceiverItf](itf/instancestatusreceiver.hpp) - receives instances statuses;
 - [aos::cm::launcher::EnvVarHandlerItf](itf/envvarhandler.hpp) - overrides instances env vars;
 - [aos::instancestatusprovider::ProviderItf](../../common/instancestatusprovider/itf/instancestatusprovider.hpp) -
-  notifies other modules about instances statuses.
+  provides instances statuses to monitoring.
 
 It requires the following interfaces:
 
@@ -28,7 +28,12 @@ It requires the following interfaces:
 - [aos::cm::storagestate::StorageStateItf](../storagestate/itf/storagestate.hpp) - prepares storage and state for
   instances;
 - [aos::cm::networkmanager::NetworkManagerItf](../networkmanager/itf/networkmanager.hpp) - configures instances notwork;
-- [aos::cm::unitconfig::NodeConfigProviderItf](../unitconfig/itf/nodeconfigprovider.hpp) - gets node configuration.
+- [aos::cm::unitconfig::NodeConfigProviderItf](../unitconfig/itf/nodeconfigprovider.hpp) - gets node configuration;
+- [aos::cm::statushandler::HandlerItf](../statushandler/itf/statushandler.hpp) - sets statuses of the instances that
+  are not assigned to any node.
+
+Other modules get the instances statuses of the unit from the status handler. The nodes report the statuses of the
+instances scheduled to them, and the launcher sets the statuses of the unassigned instances only.
 
 ```mermaid
 classDiagram
@@ -85,9 +90,12 @@ classDiagram
         <<interface>>
     }
 
-    LauncherItf ..|> InstanceStatusProviderItf
+    class StatusHandlerItf ["aos::cm::statushandler::HandlerItf"] {
+        <<interface>>
+    }
 
     Launcher ..|> LauncherItf
+    Launcher ..|> InstanceStatusProviderItf
     Launcher ..|> InstanceStatusReceiverItf
     Launcher ..|> EnvVarHandlerItf
 
@@ -99,6 +107,7 @@ classDiagram
     Launcher ..> StorageStateItf
     Launcher ..> NetworkManagerItf
     Launcher ..> NodeConfigProviderItf
+    Launcher ..> StatusHandlerItf
 ```
 
 ## Initialization
@@ -114,20 +123,20 @@ Normal startup sequence looks as the following:
 
 ```mermaid
 sequenceDiagram
-    participant updatemanager
+    participant monitoring
     participant launcher
     participant smcontroller
 
     Note over launcher: Init
 
-    updatemanager ->>+ launcher: GetInstancesStatuses
-    launcher -->>- updatemanager: activating
+    monitoring ->>+ launcher: GetInstancesStatuses
+    launcher -->>- monitoring: activating
 
     loop Receive instances statuses
         smcontroller -->> launcher: OnInstanceStatusReceived(active)
 
         loop Notifies status listeners
-            launcher -->> updatemanager: OnInstancesStatusesChanged(active)
+            launcher -->> monitoring: OnInstancesStatusesChanged(active)
         end
     end
 
@@ -135,16 +144,12 @@ sequenceDiagram
         smcontroller -->> launcher: OnNodeInstancesStatusesReceived
 
         loop Notifies status listeners if state changed
-            launcher -->> updatemanager: OnInstancesStatusesChanged
+            launcher -->> monitoring: OnInstancesStatusesChanged
         end
     end
 ```
 
 ## aos::cm::launcher::LauncherItf
-
-### GetInstancesStatuses
-
-Returns current instances statuses.
 
 ### RunInstances
 
@@ -154,71 +159,64 @@ Each run request carries the image index digest of the update item (`mIndexDiges
 The launcher stores it in `InstanceInfo` and resolves the image index through
 `common::imagemanager::ItemInfoProviderItf::GetBlobPath` and `OCISpecItf::LoadImageIndex`.
 
-This function is blocked till all update instances requests are confirmed or fail.
+This function is blocked till all run requests are accepted by the nodes or fail.
 
-For each node the launcher sends the full desired set of the node instances with the synchronous
-`InstanceRunnerItf::RunInstances` call. Before the node accepts the request, it sends its new instances statuses, which
-replace the node running instances. When the launch is finished on the node, it sends its instances statuses again. The
-launcher waits for both lists from each node. Further state changes are reported asynchronously.
+After the balancing, the launcher sets the statuses of the instances that are not scheduled to any node in the status
+handler. The list is set even if it is empty: it replaces the unassigned instances of the previous balancing.
+
+Then for each connected node the launcher sends the full desired set of the node instances with the synchronous
+`InstanceRunnerItf::RunInstances` call. Before the node accepts the request, it sends its new instances statuses to the
+status handler. So when the launcher returns, the status handler contains the statuses of all instances. The launcher
+doesn't wait for further node statuses: state changes are reported to the status handler asynchronously.
+
+If a node fails the run request, it doesn't send its new statuses. Then the launcher sets the list of unassigned
+instances again: it also contains all instances scheduled to the failed nodes, in the failed state with the error of the
+run request. The failed nodes are kept until the next balancing: if resending the instances to a node fails later, this
+node is added to them, so the instances of the nodes failed earlier stay in the list. A connected node is removed from
+the failed nodes when the instances are resent to it successfully, as it reports their statuses again.
 
 ```mermaid
 sequenceDiagram
     participant updatemanager
     participant launcher
+    participant statushandler
     participant smcontroller
-
-    Note over launcher: Init
 
     updatemanager ->>+ launcher: RunInstances
     launcher -->> launcher: Schedule and prepared instances
+    launcher ->> statushandler: SetUnassignedInstancesStatuses
 
     loop Run instances on all nodes
         launcher ->>+ smcontroller: RunInstances
-        smcontroller -->> launcher: OnNodeInstancesStatusesReceived
-        smcontroller -->>- launcher: OK
+        smcontroller ->> statushandler: SetNodeInstancesStatuses
+        smcontroller -->>- launcher: error
     end
 
-    loop Receive instances statuses
-        smcontroller -->> launcher: OnInstanceStatusReceived
-
-        loop Notifies status listeners
-            launcher -->> updatemanager: OnInstancesStatusesChanged
-        end
+    opt run request failed for some nodes
+        launcher ->> statushandler: SetUnassignedInstancesStatuses
     end
 
-    loop Wait all nodes full instances statuses
-        smcontroller -->> launcher: OnNodeInstancesStatusesReceived
+    launcher -->>- updatemanager: error
 
-        loop Notifies status listeners if state changed
-            launcher -->> updatemanager: OnInstancesStatusesChanged
-        end
-    end
-
-    launcher -->>- updatemanager: OK
-
-    updatemanager ->>+ launcher: GetInstancesStatuses
-    launcher -->>- updatemanager: statuses
+    updatemanager ->>+ statushandler: GetAllInstancesStatuses
+    statushandler -->>- updatemanager: statuses
 ```
-
-Waiting for node instances status is guarded by configured timeout, if timeout occurs and no node instances statuses
-received, this node instances statuses are set to error. If a pending node state becomes error, all this instances
-states are set to error as well.
 
 ### Rebalance
 
 Request to rebalance instances. It may occur due to CPU or memory usage is higher than specified threshold on a node or
 node parameters, resources are changed.
 
-This function is blocked till all update instances requests are confirmed or fail.
+The instances are scheduled and sent to the nodes in the same way as by `RunInstances`.
 
-For each node the launcher sends the full desired set of the node instances with the synchronous
-`InstanceRunnerItf::RunInstances` call. Before the node accepts the request, it sends its new instances statuses, which
-replace the node running instances. When the launch is finished on the node, it sends its instances statuses again. The
-launcher waits for both lists from each node. Further state changes are reported asynchronously.
+## aos::instancestatusprovider::ProviderItf
 
-## aos::cm::launcher::StatusNotifierItf
+Notifies monitoring about changing instances statuses. Other modules get the instances statuses from the status
+handler.
 
-Notifies subscribers about changing instances statuses.
+### GetInstancesStatuses
+
+Returns current instances statuses.
 
 ### SubscribeListener
 
@@ -263,7 +261,7 @@ classDiagram
     class Launcher {
         +Start() Error
         +Stop() Error
-        +RunInstances(instances, statuses) Error
+        +RunInstances(instances) Error
         +Rebalance() Error
         +GetInstancesStatuses(statuses) Error
         +SubscribeListener(listener) Error
@@ -299,7 +297,7 @@ classDiagram
     }
 
     class Balancer {
-        +RunInstances(lock, rebalancing) Error
+        +BalanceInstances(instances, rebalancing) Error
     }
 
     class NetworkManager {

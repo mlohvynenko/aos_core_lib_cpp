@@ -96,6 +96,22 @@ public:
         mPersistentComponents = persistentComponents;
     }
 
+    // The node fails the run requests with this error and doesn't report its statuses.
+    void SetRunError(const Error& err)
+    {
+        std::lock_guard lock {mMutex};
+
+        mRunError = err;
+    }
+
+    // The node fails the run requests with this error and doesn't report its statuses.
+    void SetNodeRunError(const std::string& nodeID, const Error& err)
+    {
+        std::lock_guard lock {mMutex};
+
+        mNodeRunErrors[nodeID] = err;
+    }
+
     void SendInitialStatuses(const String& nodeID)
     {
         if (mStatusReceiver != nullptr) {
@@ -116,6 +132,14 @@ public:
             nodeRequest.mInstances.assign(instances.begin(), instances.end());
 
             mRunRequestsCondVar.notify_all();
+
+            if (!mRunError.IsNone()) {
+                return mRunError;
+            }
+
+            if (auto it = mNodeRunErrors.find(nodeID.CStr()); it != mNodeRunErrors.end() && !it->second.IsNone()) {
+                return it->second;
+            }
         }
 
         if (mStatusReceiver != nullptr) {
@@ -228,10 +252,12 @@ private:
     std::map<std::string, std::vector<InstanceStatus>> mNodeStatuses {};
     InstanceStatusReceiverItf*                         mStatusReceiver {};
 
-    bool                        mAutoUpdateStatuses {true};
-    std::vector<InstanceStatus> mInstanceStatuses {};
-    std::vector<InstanceStatus> mPersistentComponents {};
-    aos::InstanceStateEnum      mInitialState {aos::InstanceStateEnum::eActivating};
+    bool                         mAutoUpdateStatuses {true};
+    std::vector<InstanceStatus>  mInstanceStatuses {};
+    std::vector<InstanceStatus>  mPersistentComponents {};
+    aos::InstanceStateEnum       mInitialState {aos::InstanceStateEnum::eActivating};
+    Error                        mRunError;
+    std::map<std::string, Error> mNodeRunErrors;
 };
 
 } // namespace aos::cm::launcher

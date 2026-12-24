@@ -125,52 +125,80 @@ bool IsComponentInstanceUpToDate(const InstanceStatus& instanceStatus, const Des
     return instanceStatus.mState == InstanceStateEnum::eActive;
 }
 
+void AddDisconnectedNodesStatuses(Array<InstanceStatus>& statuses, const Array<InstanceStatus>& launcherStatuses)
+{
+    for (const auto& launcherStatus : launcherStatuses) {
+        if (statuses.ContainsIf([&launcherStatus](const InstanceStatus& status) {
+                return static_cast<const InstanceIdent&>(status) == static_cast<const InstanceIdent&>(launcherStatus);
+            })) {
+            continue;
+        }
+
+        if (auto err = statuses.PushBack(launcherStatus); !err.IsNone()) {
+            LOG_ERR() << "Can't add instance status of disconnected node"
+                      << Log::Field("instance", static_cast<const InstanceIdent&>(launcherStatus))
+                      << Log::Field(AOS_ERROR_WRAP(err));
+
+            return;
+        }
+    }
+}
+
 } // namespace
 
 /***********************************************************************************************************************
  * Public
  **********************************************************************************************************************/
 
-Error DesiredStatusHandler::Init(AllocatorItf& allocator, iamclient::NodeHandlerItf& nodeHandler,
+Error DesiredStatusHandler::Init(AllocatorItf& allocator, const Config& config, iamclient::NodeHandlerItf& nodeHandler,
     unitconfig::UnitConfigItf& unitConfig, imagemanager::ImageManagerItf& imageManager,
     common::imagemanager::ItemStatusProviderItf& itemStatusProvider, launcher::LauncherItf& launcher,
+    instancestatusprovider::ProviderItf& launcherStatusProvider, aos::statushandler::ProviderItf& statusProvider,
     UnitStatusHandler& unitStatusHandler, StorageItf& storage)
 {
     LOG_DBG() << "Init desired status handler";
 
-    mAllocator          = &allocator;
-    mNodeHandler        = &nodeHandler;
-    mUnitConfig         = &unitConfig;
-    mUnitStatusHandler  = &unitStatusHandler;
-    mLauncher           = &launcher;
-    mImageManager       = &imageManager;
-    mItemStatusProvider = &itemStatusProvider;
-    mStorage            = &storage;
+    mAllocator              = &allocator;
+    mWaitActiveTimeout      = config.mWaitActiveTimeout;
+    mNodeHandler            = &nodeHandler;
+    mUnitConfig             = &unitConfig;
+    mUnitStatusHandler      = &unitStatusHandler;
+    mLauncher               = &launcher;
+    mLauncherStatusProvider = &launcherStatusProvider;
+    mStatusProvider         = &statusProvider;
+    mImageManager           = &imageManager;
+    mItemStatusProvider     = &itemStatusProvider;
+    mStorage                = &storage;
 
     return ErrorEnum::eNone;
 }
 
 Error DesiredStatusHandler::Start()
 {
-    LockGuard lock {mMutex};
-
     LOG_DBG() << "Start desired status handler";
 
-    if (mIsRunning) {
-        return ErrorEnum::eWrongState;
+    {
+        LockGuard lock {mMutex};
+
+        if (mIsRunning) {
+            return ErrorEnum::eWrongState;
+        }
     }
 
-    if (auto err = mLauncher->SubscribeListener(*this); !err.IsNone()) {
+    // The status provider calls the listeners under its update lock: subscribe without holding mMutex.
+    if (auto err = mStatusProvider->SubscribeListener(*this); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
-    mIsRunning = true;
+    if (auto err = RunThread(); !err.IsNone()) {
+        if (auto unsubscribeErr = mStatusProvider->UnsubscribeListener(*this); !unsubscribeErr.IsNone()) {
+            LOG_ERR() << "Failed to unsubscribe status listener" << Log::Field(unsubscribeErr);
+        }
 
-    if (auto err = mThread.Run([this](void*) { Run(); }); !err.IsNone()) {
-        mIsRunning = false;
-
-        return AOS_ERROR_WRAP(err);
+        return err;
     }
+
+    LockGuard lock {mMutex};
 
     auto [updateState, err] = mStorage->GetUpdateState();
     if (!err.IsNone()) {
@@ -220,13 +248,16 @@ Error DesiredStatusHandler::Stop()
 
         mIsRunning = false;
 
-        if (auto notifyErr = mCondVar.NotifyOne(); !notifyErr.IsNone()) {
-            LOG_ERR() << "Can't notify desired status handler" << Log::Field(AOS_ERROR_WRAP(notifyErr));
-        }
+        NotifyEvent();
     }
 
     if (auto threadErr = mThread.Join(); !threadErr.IsNone() && err.IsNone()) {
         err = AOS_ERROR_WRAP(threadErr);
+    }
+
+    // The status provider calls the listeners under its update lock: unsubscribe without holding mMutex.
+    if (auto unsubscribeErr = mStatusProvider->UnsubscribeListener(*this); !unsubscribeErr.IsNone() && err.IsNone()) {
+        err = AOS_ERROR_WRAP(unsubscribeErr);
     }
 
     return err;
@@ -283,19 +314,18 @@ Error DesiredStatusHandler::ProcessDesiredStatus(const DesiredStatus& desiredSta
  * Private
  **********************************************************************************************************************/
 
-void DesiredStatusHandler::OnInstancesStatusesChanged(const Array<InstanceStatus>& statuses)
+void DesiredStatusHandler::OnInstanceStatusChanged(const InstanceStatus& status)
 {
-    LockGuard lock {mMutex};
+    // Don't take mMutex here, see mEventMutex. Waiting for the active instances is woken up on each status change.
+    LockGuard lock {mEventMutex};
 
-    if (!statuses.ContainsIf([](const InstanceStatus& status) {
-            return status.mState == InstanceStateEnum::eFailed && status.mError.Is(ErrorEnum::eIntegrity);
-        })) {
-        return;
+    if (status.mState == InstanceStateEnum::eFailed && status.mError.Is(ErrorEnum::eIntegrity)) {
+        mIntegrityCheckRequired = true;
     }
 
-    mIntegrityCheckRequired = true;
+    mEventPending = true;
 
-    if (auto err = mCondVar.NotifyOne(); !err.IsNone()) {
+    if (auto err = mEventCondVar.NotifyOne(); !err.IsNone()) {
         LOG_ERR() << "Can't notify desired status handler" << Log::Field(AOS_ERROR_WRAP(err));
     }
 }
@@ -304,9 +334,7 @@ void DesiredStatusHandler::StartUpdate(const UpdateState& state)
 {
     SetState(state);
 
-    if (auto err = mCondVar.NotifyOne(); !err.IsNone()) {
-        LOG_ERR() << "Can't notify desired status handler" << Log::Field(AOS_ERROR_WRAP(err));
-    }
+    NotifyEvent();
 }
 
 void DesiredStatusHandler::CancelUpdate()
@@ -317,6 +345,9 @@ void DesiredStatusHandler::CancelUpdate()
 
     mCancelCurrentUpdate = true;
 
+    // Wake up the update waiting for the instances to become active.
+    NotifyEvent();
+
     if (mUpdateState == UpdateStateEnum::eDownloading || mUpdateState == UpdateStateEnum::eInstalling
         || mUpdateState == UpdateStateEnum::eRecovering) {
         if (auto err = mImageManager->Cancel(); !err.IsNone()) {
@@ -325,18 +356,88 @@ void DesiredStatusHandler::CancelUpdate()
     }
 }
 
+Error DesiredStatusHandler::RunThread()
+{
+    LockGuard lock {mMutex};
+
+    mIsRunning = true;
+
+    if (auto err = mThread.Run([this](void*) { Run(); }); !err.IsNone()) {
+        mIsRunning = false;
+
+        return AOS_ERROR_WRAP(err);
+    }
+
+    return ErrorEnum::eNone;
+}
+
+void DesiredStatusHandler::NotifyEvent()
+{
+    LockGuard lock {mEventMutex};
+
+    mEventPending = true;
+
+    if (auto err = mEventCondVar.NotifyOne(); !err.IsNone()) {
+        LOG_ERR() << "Can't notify desired status handler" << Log::Field(AOS_ERROR_WRAP(err));
+    }
+}
+
+Error DesiredStatusHandler::WaitEvent()
+{
+    UniqueLock lock {mEventMutex};
+
+    if (auto err = mEventCondVar.Wait(lock, [this]() { return mEventPending; }); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    mEventPending = false;
+
+    return ErrorEnum::eNone;
+}
+
+Error DesiredStatusHandler::WaitEvent(const Duration& timeout)
+{
+    UniqueLock lock {mEventMutex};
+
+    if (auto err = mEventCondVar.Wait(lock, timeout, [this]() { return mEventPending; });
+        !err.IsNone() && !err.Is(ErrorEnum::eTimeout)) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    mEventPending = false;
+
+    return ErrorEnum::eNone;
+}
+
+bool DesiredStatusHandler::IsIntegrityCheckRequired()
+{
+    LockGuard lock {mEventMutex};
+
+    return mIntegrityCheckRequired;
+}
+
+void DesiredStatusHandler::ClearIntegrityCheckRequired()
+{
+    LockGuard lock {mEventMutex};
+
+    mIntegrityCheckRequired = false;
+}
+
 void DesiredStatusHandler::Run()
 {
     while (true) {
         {
             UniqueLock lock {mMutex};
 
-            if (auto err = mCondVar.Wait(lock,
-                    [this]() {
-                        return !mIsRunning || mUpdateState != UpdateStateEnum::eNone || mIntegrityCheckRequired;
-                    });
-                !err.IsNone()) {
-                LOG_ERR() << "Error waiting cond var" << Log::Field(err);
+            // The events are set after the state is changed, so an event that comes after the check wakes the wait up.
+            while (mIsRunning && mUpdateState == UpdateStateEnum::eNone && !IsIntegrityCheckRequired()) {
+                (void)lock.Unlock();
+
+                if (auto err = WaitEvent(); !err.IsNone()) {
+                    LOG_ERR() << "Error waiting event" << Log::Field(err);
+                }
+
+                (void)lock.Lock();
             }
 
             if (!mIsRunning) {
@@ -344,7 +445,7 @@ void DesiredStatusHandler::Run()
             }
 
             if (mUpdateState == UpdateStateEnum::eNone) {
-                mIntegrityCheckRequired = false;
+                ClearIntegrityCheckRequired();
 
                 mPendingDesiredStatus = mCurrentDesiredStatus;
 
@@ -372,7 +473,7 @@ void DesiredStatusHandler::Run()
 
             // The instances statuses changed by the recovery itself don't start the recovery again.
             if (isRecovery) {
-                mIntegrityCheckRequired = false;
+                ClearIntegrityCheckRequired();
             }
 
             if (auto err = mUnitStatusHandler->SendFullUnitStatus(); !err.IsNone()) {
@@ -607,6 +708,23 @@ Error DesiredStatusHandler::RecoverItems()
     return ErrorEnum::eNone;
 }
 
+void DesiredStatusHandler::FailActivatingInstances(Array<InstanceStatus>& instancesStatuses) const
+{
+    for (auto& status : instancesStatuses) {
+        // A component is activated by its runtime, which may take longer, e.g. it reboots the node: its activation
+        // result is reported by the node.
+        if (status.mState != InstanceStateEnum::eActivating || status.mType == UpdateItemTypeEnum::eComponent) {
+            continue;
+        }
+
+        LOG_ERR() << "Instance failed to activate" << Log::Field("instance", static_cast<const InstanceIdent&>(status))
+                  << Log::Field("nodeID", status.mNodeID) << Log::Field("runtimeID", status.mRuntimeID);
+
+        status.mState = InstanceStateEnum::eFailed;
+        status.mError = AOS_ERROR_WRAP(ErrorEnum::eTimeout);
+    }
+}
+
 void DesiredStatusHandler::SetItemsFailed(const Array<InstanceStatus>& instancesStatuses)
 {
     for (const auto& item : mCurrentDesiredStatus.mUpdateItems) {
@@ -650,7 +768,7 @@ Error DesiredStatusHandler::GetIntegrityFailedItems(Array<const UpdateItemInfo*>
         return AOS_ERROR_WRAP(err);
     }
 
-    if (auto err = mLauncher->GetInstancesStatuses(*instancesStatuses); !err.IsNone()) {
+    if (auto err = mStatusProvider->GetAllInstancesStatuses(*instancesStatuses); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
@@ -768,11 +886,6 @@ Error DesiredStatusHandler::LaunchInstances()
         return AOS_ERROR_WRAP(ErrorEnum::eNoMemory);
     }
 
-    auto instancesStatuses = MakeUnique<StaticArray<InstanceStatus, cMaxNumInstances>>(mAllocator);
-    if (!instancesStatuses) {
-        return AOS_ERROR_WRAP(ErrorEnum::eNoMemory);
-    }
-
     LOG_INF() << "[profiling] Launch instances start" << Log::Field("count", mCurrentDesiredStatus.mInstances.Size());
 
     for (const auto& desiredInstance : mCurrentDesiredStatus.mInstances) {
@@ -815,21 +928,39 @@ Error DesiredStatusHandler::LaunchInstances()
         }
     }
 
-    if (auto err = mLauncher->RunInstances(*runRequest, *instancesStatuses); !err.IsNone()) {
+    if (auto err = mLauncher->RunInstances(*runRequest); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
-    }
-
-    for (const auto& instanceStatus : *instancesStatuses) {
-        if (instanceStatus.mState == InstanceStateEnum::eFailed) {
-            LOG_ERR() << "Failed to launch instance"
-                      << Log::Field("item", static_cast<const InstanceIdent&>(instanceStatus))
-                      << Log::Field("err", instanceStatus.mError);
-        }
     }
 
     LOG_INF() << "[profiling] Launch instances end";
 
     return ErrorEnum::eNone;
+}
+
+RetWithError<bool> DesiredStatusHandler::GetWaitedInstancesStatuses(
+    Array<InstanceStatus>& statuses, Array<InstanceStatus>& launcherStatuses)
+{
+    if (auto err = mStatusProvider->GetAllInstancesStatuses(statuses); !err.IsNone()) {
+        return {false, AOS_ERROR_WRAP(err)};
+    }
+
+    const auto isActivating
+        = [](const InstanceStatus& status) { return status.mState == InstanceStateEnum::eActivating; };
+
+    if (statuses.ContainsIf(isActivating)) {
+        return {true, ErrorEnum::eNone};
+    }
+
+    // The status handler removes the statuses of a disconnected node, e.g. while the node reboots to activate a
+    // component. The launcher keeps the last known statuses of this node: before the wait is finished, they are used
+    // for the instances the status handler doesn't have, so the node reports the activation result first.
+    if (auto err = mLauncherStatusProvider->GetInstancesStatuses(launcherStatuses); !err.IsNone()) {
+        return {false, AOS_ERROR_WRAP(err)};
+    }
+
+    AddDisconnectedNodesStatuses(statuses, launcherStatuses);
+
+    return {statuses.ContainsIf(isActivating), ErrorEnum::eNone};
 }
 
 Error DesiredStatusHandler::WaitInstancesActive()
@@ -841,29 +972,51 @@ Error DesiredStatusHandler::WaitInstancesActive()
         return AOS_ERROR_WRAP(ErrorEnum::eNoMemory);
     }
 
-    while (mIsRunning) {
-        if (auto err = mLauncher->GetInstancesStatuses(*instancesStatuses); !err.IsNone()) {
-            return AOS_ERROR_WRAP(err);
+    auto launcherStatuses = MakeUnique<StaticArray<InstanceStatus, cMaxNumInstances>>(mAllocator);
+    if (!launcherStatuses) {
+        return AOS_ERROR_WRAP(ErrorEnum::eNoMemory);
+    }
+
+    const auto deadline = Time::Now().Add(mWaitActiveTimeout);
+
+    while (true) {
+        // Clear the event before the statuses are read, so a change after reading wakes the wait up.
+        {
+            LockGuard lock {mEventMutex};
+
+            mEventPending = false;
         }
 
-        auto allActive = true;
+        {
+            LockGuard lock {mMutex};
 
-        for (const auto& instanceStatus : *instancesStatuses) {
-            if (instanceStatus.mState == InstanceStateEnum::eActivating) {
-                allActive = false;
+            // On stop or cancel the update doesn't finish, so the items aren't failed by the statuses.
+            if (!mIsRunning || mCancelCurrentUpdate) {
+                LOG_INF() << "[profiling] Wait instances active interrupted";
 
-                break;
+                return ErrorEnum::eNone;
             }
         }
 
-        if (allActive) {
+        auto [activating, err] = GetWaitedInstancesStatuses(*instancesStatuses, *launcherStatuses);
+        if (!err.IsNone()) {
+            return err;
+        }
+
+        const auto remaining = deadline.Sub(Time::Now());
+
+        if (!activating || remaining <= Duration(0)) {
+            // On timeout the instances that are still activating are failed.
+            if (activating) {
+                FailActivatingInstances(*instancesStatuses);
+            }
+
             break;
         }
 
-        UniqueLock lock {mMutex};
-
-        if (auto err = mCondVar.Wait(lock, cWaitActiveTimeout); !err.IsNone()) {
-            return AOS_ERROR_WRAP(err);
+        err = WaitEvent(remaining < cWaitActiveCheckPeriod ? remaining : cWaitActiveCheckPeriod);
+        if (!err.IsNone()) {
+            return err;
         }
     }
 
@@ -1007,7 +1160,10 @@ bool DesiredStatusHandler::IsUpdateInstancesRequired(const DesiredStatus& desire
         return true;
     }
 
-    if (auto err = mLauncher->GetInstancesStatuses(*instancesStatuses); !err.IsNone()) {
+    // The launcher statuses are used instead of the status handler ones: the status handler removes the statuses of a
+    // disconnected node, while the launcher keeps its instances scheduled to this node. Otherwise, each desired status
+    // would require to run instances while any node is disconnected.
+    if (auto err = mLauncherStatusProvider->GetInstancesStatuses(*instancesStatuses); !err.IsNone()) {
         LOG_ERR() << "Failed to get instances statuses" << Log::Field(err);
 
         return true;

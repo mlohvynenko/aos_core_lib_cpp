@@ -18,11 +18,7 @@ namespace aos::cm::launcher {
  */
 class LauncherMock : public LauncherItf {
 public:
-    MOCK_METHOD(
-        Error, RunInstances, (const Array<RunInstanceRequest>& instances, Array<InstanceStatus>& statuses), (override));
-    MOCK_METHOD(Error, GetInstancesStatuses, (Array<InstanceStatus> & statuses), (override));
-    MOCK_METHOD(Error, SubscribeListener, (instancestatusprovider::ListenerItf & listener), (override));
-    MOCK_METHOD(Error, UnsubscribeListener, (instancestatusprovider::ListenerItf & listener), (override));
+    MOCK_METHOD(Error, RunInstances, (const Array<RunInstanceRequest>& instances), (override));
 };
 
 } // namespace aos::cm::launcher

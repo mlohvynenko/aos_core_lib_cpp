@@ -23,6 +23,7 @@
 #include <core/common/tests/mocks/instancestatusprovidermock.hpp>
 #include <core/common/tests/mocks/itemstatusprovidermock.hpp>
 #include <core/common/tests/mocks/nodehandlermock.hpp>
+#include <core/common/tests/mocks/statushandlermock.hpp>
 #include <core/common/tests/stubs/testallocator.hpp>
 #include <core/common/tests/utils/log.hpp>
 #include <core/common/tests/utils/utils.hpp>
@@ -381,9 +382,15 @@ protected:
         Config config {cUnitStatusSendTimeout};
 
         auto err = mUpdateManager.Init(mAllocator, config, mIdentProviderMock, mNodeHandlerMock, mUnitConfigMock,
-            mNodeInfoProviderMock, mImageManagerMock, mItemStatusProviderMock, mLauncherMock, mCloudConnectionMock,
-            mSenderStub, mStorageStub);
+            mNodeInfoProviderMock, mImageManagerMock, mItemStatusProviderMock, mLauncherMock,
+            mLauncherStatusProviderMock, mStatusProviderMock, mCloudConnectionMock, mSenderStub, mStorageStub);
         EXPECT_TRUE(err.IsNone()) << "Failed to initialize update manager: " << tests::utils::ErrorToStr(err);
+
+        // By default, the launcher has the same instances as the status handler.
+        ON_CALL(mLauncherStatusProviderMock, GetInstancesStatuses(_))
+            .WillByDefault(Invoke([this](Array<InstanceStatus>& statuses) {
+                return mStatusProviderMock.GetAllInstancesStatuses(statuses);
+            }));
 
         EXPECT_CALL(mCloudConnectionMock, SubscribeListener(_))
             .WillRepeatedly(Invoke([&](cloudconnection::ConnectionListenerItf& listener) {
@@ -403,8 +410,8 @@ protected:
 
                 return ErrorEnum::eNone;
             }));
-        EXPECT_CALL(mLauncherMock, SubscribeListener(_))
-            .WillRepeatedly(Invoke([&](instancestatusprovider::ListenerItf& listener) {
+        EXPECT_CALL(mStatusProviderMock, SubscribeListener(_))
+            .WillRepeatedly(Invoke([&](aos::statushandler::ListenerItf& listener) {
                 mInstanceStatusListener = &listener;
                 mInstanceStatusListeners.push_back(&listener);
 
@@ -453,8 +460,10 @@ protected:
 
                 return ErrorEnum::eNone;
             }));
-        EXPECT_CALL(mLauncherMock, UnsubscribeListener(_))
-            .WillOnce(Invoke([&](instancestatusprovider::ListenerItf& listener) {
+        // Both the desired and the unit status handlers unsubscribe.
+        EXPECT_CALL(mStatusProviderMock, UnsubscribeListener(_))
+            .Times(2)
+            .WillRepeatedly(Invoke([&](aos::statushandler::ListenerItf& listener) {
                 (void)listener;
 
                 mInstanceStatusListener = nullptr;
@@ -479,7 +488,9 @@ protected:
     void NotifyInstancesStatusesChanged(const Array<InstanceStatus>& statuses)
     {
         for (auto* listener : mInstanceStatusListeners) {
-            listener->OnInstancesStatusesChanged(statuses);
+            for (const auto& changedStatus : statuses) {
+                listener->OnInstanceStatusChanged(changedStatus);
+            }
         }
     }
 
@@ -514,6 +525,8 @@ protected:
     NiceMock<imagemanager::ImageManagerMock>               mImageManagerMock;
     NiceMock<common::imagemanager::ItemStatusProviderMock> mItemStatusProviderMock;
     NiceMock<launcher::LauncherMock>                       mLauncherMock;
+    NiceMock<aos::statushandler::ProviderMock>             mStatusProviderMock;
+    NiceMock<instancestatusprovider::ProviderMock>         mLauncherStatusProviderMock;
     NiceMock<cloudconnection::CloudConnectionMock>         mCloudConnectionMock;
     SenderStub                                             mSenderStub;
     StorageStub                                            mStorageStub;
@@ -521,11 +534,11 @@ protected:
     cloudconnection::ConnectionListenerItf*      mConnectionListener {};
     nodeinfoprovider::NodeInfoListenerItf*       mNodeInfoListener {};
     common::imagemanager::ItemStatusListenerItf* mItemStatusListener {};
-    instancestatusprovider::ListenerItf*         mInstanceStatusListener {};
+    aos::statushandler::ListenerItf*             mInstanceStatusListener {};
     iamclient::SubjectsListenerItf*              mSubjectsListener {};
 
-    std::vector<instancestatusprovider::ListenerItf*> mInstanceStatusListeners;
-    bool                                              mUpdateManagerStopped {};
+    std::vector<aos::statushandler::ListenerItf*> mInstanceStatusListeners;
+    bool                                          mUpdateManagerStopped {};
 };
 
 /***********************************************************************************************************************
@@ -595,7 +608,7 @@ TEST_F(UpdateManagerTest, SendUnitStatusOnCloudConnect)
     CreateInstancesStatuses(*expectedUnitStatus, "item2", UpdateItemTypeEnum::eService, "subject2", "1.0.0", 3);
     CreateInstancesStatuses(*expectedUnitStatus, "item3", UpdateItemTypeEnum::eComponent, "subject3", "1.0.0", 1);
 
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillOnce(Invoke([&](Array<InstanceStatus>& instances) {
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).WillOnce(Invoke([&](Array<InstanceStatus>& instances) {
         ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
         return ErrorEnum::eNone;
@@ -716,7 +729,9 @@ TEST_F(UpdateManagerTest, SendDeltaUnitStatus)
 
     // Notify instances statuses changed
 
-    mInstanceStatusListener->OnInstancesStatusesChanged(*statuses);
+    for (const auto& changedStatus : *statuses) {
+        mInstanceStatusListener->OnInstanceStatusChanged(changedStatus);
+    }
 
     ChangeInstancesStatuses(*expectedUnitStatus, "item1", "subject1", "1.0.0", 4, InstanceStateEnum::eActive);
     ChangeInstancesStatuses(*expectedUnitStatus, "item2", "subject1", "1.0.0", 3, InstanceStateEnum::eActive);
@@ -735,7 +750,9 @@ TEST_F(UpdateManagerTest, SendDeltaUnitStatus)
 
     // Notify instances statuses changed
 
-    mInstanceStatusListener->OnInstancesStatusesChanged(*statuses);
+    for (const auto& changedStatus : *statuses) {
+        mInstanceStatusListener->OnInstanceStatusChanged(changedStatus);
+    }
 
     EXPECT_EQ(mSenderStub.WaitSendUnitStatus(), *expectedUnitStatus);
 
@@ -791,7 +808,7 @@ TEST_F(UpdateManagerTest, SendUnitStatusWithPersistentItems)
     CreateInstancesStatuses(*expectedUnitStatus, "item3", UpdateItemTypeEnum::eComponent, "subject2", "1.0.0", 1,
         InstanceStateEnum::eActive, true);
 
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillOnce(Invoke([&](Array<InstanceStatus>& instances) {
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).WillOnce(Invoke([&](Array<InstanceStatus>& instances) {
         ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
         return ErrorEnum::eNone;
@@ -895,7 +912,7 @@ TEST_F(UpdateManagerTest, ProcessFullDesiredStatus)
 
     std::atomic_bool instancesLaunched {false};
 
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -952,7 +969,9 @@ TEST_F(UpdateManagerTest, ProcessFullDesiredStatus)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_))
+    // The launcher has no statuses of disconnected nodes: the status handler statuses are used only.
+    ON_CALL(mLauncherStatusProviderMock, GetInstancesStatuses(_)).WillByDefault(Return(ErrorEnum::eNone));
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
         .Times(2)
         .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
             for (const auto& instancesStatuses : expectedUnitStatus->mInstances.GetValue()) {
@@ -1061,7 +1080,7 @@ TEST_F(UpdateManagerTest, CancelCurrentUpdate)
 
     std::atomic_bool instancesLaunched {false};
 
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -1083,7 +1102,9 @@ TEST_F(UpdateManagerTest, CancelCurrentUpdate)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_))
+    // The launcher has no statuses of disconnected nodes: the status handler statuses are used only.
+    ON_CALL(mLauncherStatusProviderMock, GetInstancesStatuses(_)).WillByDefault(Return(ErrorEnum::eNone));
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
         .Times(2)
         .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
             ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
@@ -1165,11 +1186,13 @@ TEST_F(UpdateManagerTest, ResumeUpdateAfterRestart)
 
     CreateRunRequest(*desiredStatus, *runRequest);
 
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).Times(1);
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).Times(1);
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, GetItemsStatuses(_))
         .WillRepeatedly(DoAll(SetArgReferee<0>(expectedUnitStatus->mUpdateItems.GetValue()), Return(ErrorEnum::eNone)));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_))
+    // The launcher has no statuses of disconnected nodes: the status handler statuses are used only.
+    ON_CALL(mLauncherStatusProviderMock, GetInstancesStatuses(_)).WillByDefault(Return(ErrorEnum::eNone));
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
         .Times(2)
         .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
             ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
@@ -1318,7 +1341,7 @@ TEST_F(UpdateManagerTest, InstallItemFailed)
     EXPECT_CALL(mImageManagerMock, InstallItem(desiredStatus->mUpdateItems[1])).WillOnce(Return(ErrorEnum::eFailed));
     std::atomic_bool instancesLaunched {false};
 
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -1334,11 +1357,12 @@ TEST_F(UpdateManagerTest, InstallItemFailed)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -1393,7 +1417,7 @@ TEST_F(UpdateManagerTest, InstallSkipsInstalledAndFailedItems)
     EXPECT_CALL(mImageManagerMock, InstallItem(_)).Times(0);
     EXPECT_CALL(mImageManagerMock, InstallItem(desiredStatus->mUpdateItems[2])).WillOnce(Return(ErrorEnum::eNone));
     EXPECT_CALL(mImageManagerMock, InstallItem(desiredStatus->mUpdateItems[3])).WillOnce(Return(ErrorEnum::eNone));
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -1416,11 +1440,12 @@ TEST_F(UpdateManagerTest, InstallSkipsInstalledAndFailedItems)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -1680,7 +1705,7 @@ TEST_F(UpdateManagerTest, RecoverItemsWithIntegrityError)
         return ErrorEnum::eNone;
     };
 
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).Times(2).WillRepeatedly(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).Times(2).WillRepeatedly(InvokeWithoutArgs([&]() {
         numRuns++;
 
         // The launcher reports the changed instances statuses
@@ -1700,7 +1725,7 @@ TEST_F(UpdateManagerTest, RecoverItemsWithIntegrityError)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke(getInstancesStatuses));
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).WillRepeatedly(Invoke(getInstancesStatuses));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -1753,7 +1778,7 @@ TEST_F(UpdateManagerTest, OtherVersionInstanceDoesNotRecoverItems)
     EXPECT_CALL(mImageManagerMock, InstallItem(desiredStatus->mUpdateItems[0])).WillOnce(Return(ErrorEnum::eNone));
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -1766,11 +1791,12 @@ TEST_F(UpdateManagerTest, OtherVersionInstanceDoesNotRecoverItems)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -1823,7 +1849,7 @@ TEST_F(UpdateManagerTest, PartiallyFailedInstances)
     EXPECT_CALL(mImageManagerMock, InstallItem(desiredStatus->mUpdateItems[1])).WillOnce(Return(ErrorEnum::eNone));
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         numRuns++;
 
         return ErrorEnum::eNone;
@@ -1836,18 +1862,19 @@ TEST_F(UpdateManagerTest, PartiallyFailedInstances)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
-        if (numRuns == 1) {
-            instances[0].mState = InstanceStateEnum::eFailed;
-            instances[0].mError = ErrorEnum::eFailed;
-            instances[3].mState = InstanceStateEnum::eFailed;
-            instances[3].mError = ErrorEnum::eIntegrity;
-        }
+            if (numRuns == 1) {
+                instances[0].mState = InstanceStateEnum::eFailed;
+                instances[0].mError = ErrorEnum::eFailed;
+                instances[3].mState = InstanceStateEnum::eFailed;
+                instances[3].mError = ErrorEnum::eIntegrity;
+            }
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -1918,7 +1945,7 @@ TEST_F(UpdateManagerTest, ResumeRecoveringAfterRestart)
             return ErrorEnum::eNone;
         }));
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -1930,13 +1957,14 @@ TEST_F(UpdateManagerTest, ResumeRecoveringAfterRestart)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        const auto& status = instancesLaunched ? activeUnitStatus : failedUnitStatus;
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            const auto& status = instancesLaunched ? activeUnitStatus : failedUnitStatus;
 
-        ConvertInstancesStatuses(status->mInstances.GetValue(), instances);
+            ConvertInstancesStatuses(status->mInstances.GetValue(), instances);
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     err = mUpdateManager.Start();
     EXPECT_TRUE(err.IsNone()) << "Failed to start update manager: " << tests::utils::ErrorToStr(err);
@@ -2013,7 +2041,7 @@ TEST_F(UpdateManagerTest, RecoverItemsOnInstanceStatusWithIntegrityError)
         }));
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).Times(2).WillRepeatedly(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).Times(2).WillRepeatedly(InvokeWithoutArgs([&]() {
         sInstanceStatusStorage.Back().mState = InstanceStateEnum::eActive;
         sInstanceStatusStorage.Back().mError = ErrorEnum::eNone;
 
@@ -2033,13 +2061,14 @@ TEST_F(UpdateManagerTest, RecoverItemsOnInstanceStatusWithIntegrityError)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        if (numRuns > 0) {
-            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
-        }
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            if (numRuns > 0) {
+                ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+            }
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -2114,7 +2143,7 @@ TEST_F(UpdateManagerTest, RecoverItemsOnInstanceStatusAfterDesiredStatus)
     }));
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         sInstanceStatusStorage.Back().mState = InstanceStateEnum::eActive;
         sInstanceStatusStorage.Back().mError = ErrorEnum::eNone;
 
@@ -2130,13 +2159,14 @@ TEST_F(UpdateManagerTest, RecoverItemsOnInstanceStatusAfterDesiredStatus)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        if (true) {
-            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
-        }
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            if (true) {
+                ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+            }
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     // The desired status arrives before the node reports the instances statuses
 
@@ -2213,7 +2243,7 @@ TEST_F(UpdateManagerTest, RecoverItemsOnInstanceStatusFailsAgain)
         }));
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).Times(3).WillRepeatedly(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).Times(3).WillRepeatedly(InvokeWithoutArgs([&]() {
         if (++numRuns == 1) {
             sInstanceStatusStorage.Back().mState = InstanceStateEnum::eActive;
             sInstanceStatusStorage.Back().mError = ErrorEnum::eNone;
@@ -2236,13 +2266,14 @@ TEST_F(UpdateManagerTest, RecoverItemsOnInstanceStatusFailsAgain)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        if (numRuns > 0) {
-            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
-        }
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            if (numRuns > 0) {
+                ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+            }
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -2312,7 +2343,7 @@ TEST_F(UpdateManagerTest, OtherErrorInstanceStatusDoesNotRecoverItems)
     EXPECT_CALL(mImageManagerMock, InstallItem(desiredStatus->mUpdateItems[0])).WillOnce(Return(ErrorEnum::eNone));
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -2325,13 +2356,14 @@ TEST_F(UpdateManagerTest, OtherErrorInstanceStatusDoesNotRecoverItems)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        if (instancesLaunched) {
-            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
-        }
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            if (instancesLaunched) {
+                ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+            }
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -2409,7 +2441,7 @@ TEST_F(UpdateManagerTest, NewDesiredStatusCancelsRecovering)
     }));
     EXPECT_CALL(mImageManagerMock, RemoveItem(_, _)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(_, _)).Times(2).WillRepeatedly(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(_)).Times(2).WillRepeatedly(InvokeWithoutArgs([&]() {
         // The launcher reports the instances failed by the first launch, which starts the recovery after the update
 
         if (++numRuns == 1) {
@@ -2440,15 +2472,16 @@ TEST_F(UpdateManagerTest, NewDesiredStatusCancelsRecovering)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
-        if (numRuns == 1) {
-            SetInstancesFailed(instances, "item1", ErrorEnum::eIntegrity);
-        }
+            if (numRuns == 1) {
+                SetInstancesFailed(instances, "item1", ErrorEnum::eIntegrity);
+            }
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -2649,7 +2682,7 @@ TEST_F(UpdateManagerTest, FinalizeRemoveItemFails)
     EXPECT_CALL(mImageManagerMock, InstallItem(desiredStatus->mUpdateItems[0])).WillOnce(Return(ErrorEnum::eNone));
     std::atomic_bool instancesLaunched {false};
 
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -2667,11 +2700,12 @@ TEST_F(UpdateManagerTest, FinalizeRemoveItemFails)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -2719,7 +2753,7 @@ TEST_F(UpdateManagerTest, FinalizeGetStatusesFails)
 
     EXPECT_CALL(mImageManagerMock, SetCerts(_, _)).WillOnce(Return(ErrorEnum::eNone));
     EXPECT_CALL(mImageManagerMock, InstallItem(desiredStatus->mUpdateItems[0])).WillOnce(Return(ErrorEnum::eNone));
-    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest, _)).WillOnce(InvokeWithoutArgs([&]() {
+    EXPECT_CALL(mLauncherMock, RunInstances(*runRequest)).WillOnce(InvokeWithoutArgs([&]() {
         instancesLaunched = true;
 
         return ErrorEnum::eNone;
@@ -2741,11 +2775,12 @@ TEST_F(UpdateManagerTest, FinalizeGetStatusesFails)
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
-        ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& instances) {
+            ConvertInstancesStatuses(expectedUnitStatus->mInstances.GetValue(), instances);
 
-        return ErrorEnum::eNone;
-    }));
+            return ErrorEnum::eNone;
+        }));
 
     auto err = mUpdateManager.ProcessDesiredStatus(*desiredStatus);
     EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
@@ -2895,6 +2930,12 @@ protected:
 
     void SetUp() override
     {
+        // By default, the launcher has the same instances as the status handler.
+        ON_CALL(mLauncherStatusProviderMock, GetInstancesStatuses(_))
+            .WillByDefault(Invoke([this](Array<InstanceStatus>& statuses) {
+                return mStatusProviderMock.GetAllInstancesStatuses(statuses);
+            }));
+
         ON_CALL(mCloudConnectionMock, SubscribeListener(_))
             .WillByDefault(Invoke([&](cloudconnection::ConnectionListenerItf& listener) {
                 mConnectionListener = &listener;
@@ -2913,8 +2954,8 @@ protected:
 
                 return ErrorEnum::eNone;
             }));
-        ON_CALL(mLauncherMock, SubscribeListener(_))
-            .WillByDefault(Invoke([&](instancestatusprovider::ListenerItf& listener) {
+        ON_CALL(mStatusProviderMock, SubscribeListener(_))
+            .WillByDefault(Invoke([&](aos::statushandler::ListenerItf& listener) {
                 mInstanceStatusListeners.push_back(&listener);
 
                 return ErrorEnum::eNone;
@@ -2933,9 +2974,10 @@ protected:
 
         mInstanceStatusListeners.clear();
 
-        auto err = updateManager->Init(mAllocator, Config {cStatusSendTimeout}, mIdentProviderMock, mNodeHandlerMock,
-            mUnitConfigMock, mNodeInfoProviderMock, mImageManagerMock, mItemStatusProviderMock, mLauncherMock,
-            mCloudConnectionMock, mSenderMock, mStorage);
+        auto err = updateManager->Init(mAllocator, Config {cStatusSendTimeout, mWaitActiveTimeout}, mIdentProviderMock,
+            mNodeHandlerMock, mUnitConfigMock, mNodeInfoProviderMock, mImageManagerMock, mItemStatusProviderMock,
+            mLauncherMock, mLauncherStatusProviderMock, mStatusProviderMock, mCloudConnectionMock, mSenderMock,
+            mStorage);
         EXPECT_TRUE(err.IsNone()) << "Failed to initialize update manager: " << tests::utils::ErrorToStr(err);
 
         return updateManager;
@@ -2969,7 +3011,9 @@ protected:
     {
         auto numRecoveries = mStorage.GetNumRecoveries();
 
-        DesiredStatusInstanceListener()->OnInstancesStatusesChanged(statuses);
+        for (const auto& changedStatus : statuses) {
+            DesiredStatusInstanceListener()->OnInstanceStatusChanged(changedStatus);
+        }
 
         return WaitForCondition([&]() {
             return mStorage.GetNumRecoveries() > numRecoveries && mStorage.GetState() == UpdateStateEnum::eNone;
@@ -2977,13 +3021,14 @@ protected:
     }
 
     // Desired status handler subscribes to the launcher first
-    instancestatusprovider::ListenerItf* DesiredStatusInstanceListener() { return mInstanceStatusListeners.front(); }
+    aos::statushandler::ListenerItf* DesiredStatusInstanceListener() { return mInstanceStatusListeners.front(); }
 
     // Unit status handler subscribes to the launcher after the desired status handler
-    instancestatusprovider::ListenerItf* UnitStatusInstanceListener() { return mInstanceStatusListeners.back(); }
+    aos::statushandler::ListenerItf* UnitStatusInstanceListener() { return mInstanceStatusListeners.back(); }
 
     static constexpr Duration cStatusSendTimeout = 100 * Time::cMilliseconds;
 
+    Duration                                               mWaitActiveTimeout {Time::cMinutes * 10};
     TestAllocator                                          mAllocator;
     NiceMock<iamclient::IdentProviderMock>                 mIdentProviderMock;
     NiceMock<iamclient::NodeHandlerMock>                   mNodeHandlerMock;
@@ -2992,31 +3037,34 @@ protected:
     NiceMock<imagemanager::ImageManagerMock>               mImageManagerMock;
     NiceMock<common::imagemanager::ItemStatusProviderMock> mItemStatusProviderMock;
     NiceMock<launcher::LauncherMock>                       mLauncherMock;
+    NiceMock<aos::statushandler::ProviderMock>             mStatusProviderMock;
+    NiceMock<instancestatusprovider::ProviderMock>         mLauncherStatusProviderMock;
     NiceMock<cloudconnection::CloudConnectionMock>         mCloudConnectionMock;
     NiceMock<SenderMock>                                   mSenderMock;
     ControlledStorage                                      mStorage;
 
-    cloudconnection::ConnectionListenerItf*           mConnectionListener {};
-    nodeinfoprovider::NodeInfoListenerItf*            mNodeInfoListener {};
-    common::imagemanager::ItemStatusListenerItf*      mItemStatusListener {};
-    iamclient::SubjectsListenerItf*                   mSubjectsListener {};
-    std::vector<instancestatusprovider::ListenerItf*> mInstanceStatusListeners;
+    cloudconnection::ConnectionListenerItf*       mConnectionListener {};
+    nodeinfoprovider::NodeInfoListenerItf*        mNodeInfoListener {};
+    common::imagemanager::ItemStatusListenerItf*  mItemStatusListener {};
+    iamclient::SubjectsListenerItf*               mSubjectsListener {};
+    std::vector<aos::statushandler::ListenerItf*> mInstanceStatusListeners;
 };
 
 TEST_F(UpdateManagerErrorTest, StartFailsOnSubscribeError)
 {
-    enum class FailedSubscriber { eDesiredLauncher, eNodeInfo, eItemStatus, eStatusLauncher, eIdent, eCloud };
+    enum class FailedSubscriber { eDesiredStatusProvider, eNodeInfo, eItemStatus, eUnitStatusProvider, eIdent, eCloud };
 
-    for (auto failed : {FailedSubscriber::eDesiredLauncher, FailedSubscriber::eNodeInfo, FailedSubscriber::eItemStatus,
-             FailedSubscriber::eStatusLauncher, FailedSubscriber::eIdent, FailedSubscriber::eCloud}) {
-        auto updateManager         = CreateUpdateManager();
-        auto numLauncherSubscribes = 0;
+    for (auto failed :
+        {FailedSubscriber::eDesiredStatusProvider, FailedSubscriber::eNodeInfo, FailedSubscriber::eItemStatus,
+            FailedSubscriber::eUnitStatusProvider, FailedSubscriber::eIdent, FailedSubscriber::eCloud}) {
+        auto updateManager               = CreateUpdateManager();
+        auto numStatusProviderSubscribes = 0;
 
-        EXPECT_CALL(mLauncherMock, SubscribeListener(_)).WillRepeatedly(InvokeWithoutArgs([&]() -> Error {
-            numLauncherSubscribes++;
+        EXPECT_CALL(mStatusProviderMock, SubscribeListener(_)).WillRepeatedly(InvokeWithoutArgs([&]() -> Error {
+            numStatusProviderSubscribes++;
 
-            if ((failed == FailedSubscriber::eDesiredLauncher && numLauncherSubscribes == 1)
-                || (failed == FailedSubscriber::eStatusLauncher && numLauncherSubscribes == 2)) {
+            if ((failed == FailedSubscriber::eDesiredStatusProvider && numStatusProviderSubscribes == 1)
+                || (failed == FailedSubscriber::eUnitStatusProvider && numStatusProviderSubscribes == 2)) {
                 return ErrorEnum::eFailed;
             }
 
@@ -3036,13 +3084,14 @@ TEST_F(UpdateManagerErrorTest, StartFailsOnSubscribeError)
 
         err = updateManager->Stop();
 
-        if (failed == FailedSubscriber::eDesiredLauncher) {
+        if (failed == FailedSubscriber::eDesiredStatusProvider) {
             EXPECT_TRUE(err.Is(ErrorEnum::eWrongState)) << "Unexpected error: " << tests::utils::ErrorToStr(err);
         } else {
             EXPECT_TRUE(err.IsNone()) << "Failed to stop update manager: " << tests::utils::ErrorToStr(err);
         }
 
         Mock::VerifyAndClearExpectations(&mLauncherMock);
+        Mock::VerifyAndClearExpectations(&mStatusProviderMock);
         Mock::VerifyAndClearExpectations(&mNodeInfoProviderMock);
         Mock::VerifyAndClearExpectations(&mItemStatusProviderMock);
         Mock::VerifyAndClearExpectations(&mIdentProviderMock);
@@ -3052,9 +3101,9 @@ TEST_F(UpdateManagerErrorTest, StartFailsOnSubscribeError)
 
 TEST_F(UpdateManagerErrorTest, StopFailsOnUnsubscribeError)
 {
-    enum class FailedSubscriber { eNodeInfo, eItemStatus, eLauncher, eIdent, eCloud };
+    enum class FailedSubscriber { eNodeInfo, eItemStatus, eStatusProvider, eIdent, eCloud };
 
-    for (auto failed : {FailedSubscriber::eNodeInfo, FailedSubscriber::eItemStatus, FailedSubscriber::eLauncher,
+    for (auto failed : {FailedSubscriber::eNodeInfo, FailedSubscriber::eItemStatus, FailedSubscriber::eStatusProvider,
              FailedSubscriber::eIdent, FailedSubscriber::eCloud}) {
         auto updateManager = CreateAndStartUpdateManager();
 
@@ -3062,8 +3111,9 @@ TEST_F(UpdateManagerErrorTest, StopFailsOnUnsubscribeError)
             .WillRepeatedly(Return(failed == FailedSubscriber::eNodeInfo ? ErrorEnum::eFailed : ErrorEnum::eNone));
         EXPECT_CALL(mItemStatusProviderMock, UnsubscribeListener(_))
             .WillRepeatedly(Return(failed == FailedSubscriber::eItemStatus ? ErrorEnum::eFailed : ErrorEnum::eNone));
-        EXPECT_CALL(mLauncherMock, UnsubscribeListener(_))
-            .WillRepeatedly(Return(failed == FailedSubscriber::eLauncher ? ErrorEnum::eFailed : ErrorEnum::eNone));
+        EXPECT_CALL(mStatusProviderMock, UnsubscribeListener(_))
+            .WillRepeatedly(
+                Return(failed == FailedSubscriber::eStatusProvider ? ErrorEnum::eFailed : ErrorEnum::eNone));
         EXPECT_CALL(mIdentProviderMock, UnsubscribeListener(_))
             .WillRepeatedly(Return(failed == FailedSubscriber::eIdent ? ErrorEnum::eFailed : ErrorEnum::eNone));
         EXPECT_CALL(mCloudConnectionMock, UnsubscribeListener(_))
@@ -3073,6 +3123,7 @@ TEST_F(UpdateManagerErrorTest, StopFailsOnUnsubscribeError)
         EXPECT_TRUE(err.Is(ErrorEnum::eFailed)) << "Unexpected error: " << tests::utils::ErrorToStr(err);
 
         Mock::VerifyAndClearExpectations(&mLauncherMock);
+        Mock::VerifyAndClearExpectations(&mStatusProviderMock);
         Mock::VerifyAndClearExpectations(&mNodeInfoProviderMock);
         Mock::VerifyAndClearExpectations(&mItemStatusProviderMock);
         Mock::VerifyAndClearExpectations(&mIdentProviderMock);
@@ -3096,7 +3147,7 @@ TEST_F(UpdateManagerErrorTest, StartWithStorageErrors)
     mStorage.SetErrors(ErrorEnum::eNone, ErrorEnum::eNone, ErrorEnum::eFailed, ErrorEnum::eNone);
     mStorage.SetState(UpdateStateEnum::eInstalling);
 
-    EXPECT_CALL(mLauncherMock, RunInstances(_, _)).WillOnce(Return(ErrorEnum::eNone));
+    EXPECT_CALL(mLauncherMock, RunInstances(_)).WillOnce(Return(ErrorEnum::eNone));
 
     updateManager = CreateAndStartUpdateManager();
 
@@ -3175,13 +3226,13 @@ TEST_F(UpdateManagerErrorTest, UpdateStepsAllocationFailures)
 
         return ErrorEnum::eNone;
     }));
-    ON_CALL(mLauncherMock, RunInstances(_, _)).WillByDefault(InvokeWithoutArgs([&]() {
+    ON_CALL(mLauncherMock, RunInstances(_)).WillByDefault(InvokeWithoutArgs([&]() {
         numRuns++;
 
         return ErrorEnum::eNone;
     }));
 
-    // Allocations order: install items, launch request, launch statuses, wait active, finalize
+    // Allocations order: install items, launch request, wait active, finalize
 
     struct TestCase {
         int mFailAt;
@@ -3189,7 +3240,7 @@ TEST_F(UpdateManagerErrorTest, UpdateStepsAllocationFailures)
         int mExpectedRuns;
     };
 
-    for (const auto& testCase : std::vector<TestCase> {{0, 0, 0}, {1, 1, 0}, {2, 1, 0}, {3, 1, 1}, {4, 1, 1}}) {
+    for (const auto& testCase : std::vector<TestCase> {{0, 0, 0}, {1, 1, 0}, {2, 1, 1}, {3, 1, 1}}) {
         numResumes = 0;
         numRuns    = 0;
 
@@ -3276,14 +3327,14 @@ TEST_F(UpdateManagerErrorTest, IntegrityCheckErrors)
 
         return ErrorEnum::eNone;
     }));
-    ON_CALL(mLauncherMock, GetInstancesStatuses(_))
+    ON_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
         .WillByDefault(DoAll(SetArgReferee<0>(*instancesStatuses), Return(ErrorEnum::eNone)));
     ON_CALL(mImageManagerMock, InstallItem(_)).WillByDefault(InvokeWithoutArgs([&]() {
         numInstalls++;
 
         return ErrorEnum::eNone;
     }));
-    ON_CALL(mLauncherMock, RunInstances(_, _)).WillByDefault(InvokeWithoutArgs([&]() {
+    ON_CALL(mLauncherMock, RunInstances(_)).WillByDefault(InvokeWithoutArgs([&]() {
         numRuns++;
 
         return ErrorEnum::eNone;
@@ -3307,23 +3358,25 @@ TEST_F(UpdateManagerErrorTest, IntegrityCheckErrors)
     // Get items statuses fails: recovery is aborted, the items are not finalized
 
     EXPECT_CALL(mItemStatusProviderMock, GetItemsStatuses(_)).WillOnce(Return(ErrorEnum::eFailed));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).Times(0);
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).Times(0);
 
     checkRecovery("get items statuses fails", 0, 0);
 
     Mock::VerifyAndClearExpectations(&mItemStatusProviderMock);
     Mock::VerifyAndClearExpectations(&mLauncherMock);
+    Mock::VerifyAndClearExpectations(&mStatusProviderMock);
 
     // Get instances statuses fails: recovery is aborted, the items are not finalized
 
     EXPECT_CALL(mItemStatusProviderMock, GetItemsStatuses(_))
         .WillOnce(DoAll(SetArgReferee<0>(*itemsStatuses), Return(ErrorEnum::eNone)));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillOnce(Return(ErrorEnum::eFailed));
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).WillOnce(Return(ErrorEnum::eFailed));
 
     checkRecovery("get instances statuses fails", 0, 0);
 
     Mock::VerifyAndClearExpectations(&mItemStatusProviderMock);
     Mock::VerifyAndClearExpectations(&mLauncherMock);
+    Mock::VerifyAndClearExpectations(&mStatusProviderMock);
 
     // Allocation fails: allocations order is items to recover, items statuses, instances statuses
 
@@ -3373,7 +3426,7 @@ TEST_F(UpdateManagerErrorTest, CheckInstancesUpdateRequired)
 
         return ErrorEnum::eNone;
     }));
-    ON_CALL(mLauncherMock, GetInstancesStatuses(_)).WillByDefault(Invoke([&](Array<InstanceStatus>& statuses) {
+    ON_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).WillByDefault(Invoke([&](Array<InstanceStatus>& statuses) {
         std::lock_guard lock {mutex};
 
         statuses = *instancesStatuses;
@@ -3462,7 +3515,7 @@ TEST_F(UpdateManagerErrorTest, InstallUpdateItemsErrors)
     CreateUpdateItemInfo(*desiredStatus, "item1", UpdateItemTypeEnum::eService, "1.0.0");
 
     EXPECT_CALL(mImageManagerMock, InstallItem(_)).Times(0);
-    EXPECT_CALL(mLauncherMock, RunInstances(_, _)).Times(0);
+    EXPECT_CALL(mLauncherMock, RunInstances(_)).Times(0);
 
     EXPECT_CALL(mImageManagerMock, SetCerts(_, _)).WillOnce(Return(ErrorEnum::eFailed));
 
@@ -3498,15 +3551,14 @@ TEST_F(UpdateManagerErrorTest, LaunchInstancesErrors)
 
     // Launched instance fails: item is set failed, set item fail error is ignored
 
-    EXPECT_CALL(mLauncherMock, RunInstances(_, _))
-        .WillOnce(Invoke([&](const Array<launcher::RunInstanceRequest>& request, Array<InstanceStatus>& statuses) {
+    EXPECT_CALL(mLauncherMock, RunInstances(_))
+        .WillOnce(Invoke([&](const Array<launcher::RunInstanceRequest>& request) {
             runRequest  = std::make_unique<StaticArray<launcher::RunInstanceRequest, cMaxNumInstances>>();
             *runRequest = request;
-            statuses    = *launchedStatuses;
 
             return ErrorEnum::eNone;
         }));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_))
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
         .WillRepeatedly(DoAll(SetArgReferee<0>(*launchedStatuses), Return(ErrorEnum::eNone)));
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(String("item1"), String("1.0.0"), _))
         .WillOnce(Return(ErrorEnum::eFailed));
@@ -3521,14 +3573,15 @@ TEST_F(UpdateManagerErrorTest, LaunchInstancesErrors)
     EXPECT_EQ((*runRequest)[1].mSubjectInfo.mSubjectID, "subject1");
 
     Mock::VerifyAndClearExpectations(&mLauncherMock);
+    Mock::VerifyAndClearExpectations(&mStatusProviderMock);
     Mock::VerifyAndClearExpectations(&mItemStatusProviderMock);
 
     // Run instances fails: update is finished without waiting instances
 
     desiredStatus->mNodes.EmplaceBack(DesiredNodeStateInfo {"node1", DesiredNodeStateEnum::eProvisioned});
 
-    EXPECT_CALL(mLauncherMock, RunInstances(_, _)).WillOnce(Return(ErrorEnum::eFailed));
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).Times(0);
+    EXPECT_CALL(mLauncherMock, RunInstances(_)).WillOnce(Return(ErrorEnum::eFailed));
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).Times(0);
     EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
 
     ProcessAndWait(*updateManager, *desiredStatus);
@@ -3550,17 +3603,18 @@ TEST_F(UpdateManagerErrorTest, WaitInstancesActive)
 
     // Get instances statuses fails: finalize is not performed
 
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_)).WillOnce(Return(ErrorEnum::eFailed));
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).WillOnce(Return(ErrorEnum::eFailed));
     EXPECT_CALL(mItemStatusProviderMock, GetItemsStatuses(_)).Times(1);
 
     ProcessAndWait(*updateManager, *desiredStatus);
 
     Mock::VerifyAndClearExpectations(&mLauncherMock);
+    Mock::VerifyAndClearExpectations(&mStatusProviderMock);
     Mock::VerifyAndClearExpectations(&mItemStatusProviderMock);
 
     std::atomic_int numGetInstances {0};
 
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_))
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
         .WillRepeatedly(Invoke([&](Array<InstanceStatus>& statuses) -> Error {
             if (++numGetInstances == 1) {
                 statuses = *activatingStatuses;
@@ -3587,7 +3641,9 @@ TEST_F(UpdateManagerErrorTest, WaitInstancesActive)
             return true;
         }
 
-        DesiredStatusInstanceListener()->OnInstancesStatusesChanged(*statuses);
+        for (const auto& changedStatus : *statuses) {
+            DesiredStatusInstanceListener()->OnInstanceStatusChanged(changedStatus);
+        }
 
         return false;
     }));
@@ -3596,6 +3652,180 @@ TEST_F(UpdateManagerErrorTest, WaitInstancesActive)
 
     EXPECT_TRUE(WaitForCondition(
         [&]() { return mStorage.GetNumRecoveries() == 1 && mStorage.GetState() == UpdateStateEnum::eNone; }));
+
+    EXPECT_TRUE(updateManager->Stop().IsNone());
+}
+
+TEST_F(UpdateManagerErrorTest, WaitInstancesActiveIsWokenUpByStatusChange)
+{
+    auto updateManager = CreateAndStartUpdateManager();
+    auto desiredStatus = std::make_unique<DesiredStatus>();
+
+    desiredStatus->mNodes.EmplaceBack(DesiredNodeStateInfo {"node1", DesiredNodeStateEnum::eProvisioned});
+
+    const auto activatingStatus = CreateInstanceStatus(
+        "item1", "subject1", 0, UpdateItemTypeEnum::eService, "1.0.0", InstanceStateEnum::eActivating);
+    const auto activeStatus = CreateInstanceStatus(
+        "item1", "subject1", 0, UpdateItemTypeEnum::eService, "1.0.0", InstanceStateEnum::eActive);
+
+    std::atomic_bool isActive {false};
+    std::atomic_int  numGetInstances {0};
+
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& statuses) -> Error {
+            numGetInstances++;
+
+            statuses.Clear();
+
+            return statuses.PushBack(isActive ? activeStatus : activatingStatus);
+        }));
+
+    auto err = updateManager->ProcessDesiredStatus(*desiredStatus);
+    EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
+
+    // The instance is activating: the update waits for it.
+    EXPECT_TRUE(WaitForCondition([&]() { return numGetInstances >= 1; }));
+    EXPECT_EQ(mStorage.GetState(), UpdateStateEnum::eWaitingActive);
+
+    // The status change of the instance wakes up the waiting, and the update is finished.
+    isActive = true;
+
+    DesiredStatusInstanceListener()->OnInstanceStatusChanged(activeStatus);
+
+    EXPECT_TRUE(WaitForCondition([&]() { return mStorage.GetState() == UpdateStateEnum::eNone; }));
+
+    EXPECT_TRUE(updateManager->Stop().IsNone());
+}
+
+TEST_F(UpdateManagerErrorTest, ActivationTimeoutDoesntFailComponents)
+{
+    mWaitActiveTimeout = 200 * Time::cMilliseconds;
+
+    auto updateManager = CreateAndStartUpdateManager();
+    auto desiredStatus = std::make_unique<DesiredStatus>();
+
+    CreateUpdateItemInfo(*desiredStatus, "service1", UpdateItemTypeEnum::eService, "1.0.0");
+    CreateUpdateItemInfo(*desiredStatus, "component1", UpdateItemTypeEnum::eComponent, "1.0.0");
+
+    auto activatingStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
+
+    activatingStatuses->EmplaceBack(CreateInstanceStatus(
+        "service1", "subject1", 0, UpdateItemTypeEnum::eService, "1.0.0", InstanceStateEnum::eActivating));
+    activatingStatuses->EmplaceBack(CreateInstanceStatus(
+        "component1", "", 0, UpdateItemTypeEnum::eComponent, "1.0.0", InstanceStateEnum::eActivating));
+
+    ON_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillByDefault(DoAll(SetArgReferee<0>(*activatingStatuses), Return(ErrorEnum::eNone)));
+
+    // The service instance is failed by the timeout, while the component waits for the result reported by its node.
+    EXPECT_CALL(mItemStatusProviderMock, SetItemFail(String("service1"), String("1.0.0"), _))
+        .WillOnce(Invoke([](const String&, const String&, const Error& err) {
+            EXPECT_TRUE(err.Is(ErrorEnum::eTimeout));
+
+            return ErrorEnum::eNone;
+        }));
+    EXPECT_CALL(mItemStatusProviderMock, SetItemFail(String("component1"), _, _)).Times(0);
+
+    ProcessAndWait(*updateManager, *desiredStatus);
+
+    EXPECT_TRUE(updateManager->Stop().IsNone());
+}
+
+TEST_F(UpdateManagerErrorTest, WaitInstancesActiveWaitsForDisconnectedNode)
+{
+    auto updateManager = CreateAndStartUpdateManager();
+    auto desiredStatus = std::make_unique<DesiredStatus>();
+
+    desiredStatus->mNodes.EmplaceBack(DesiredNodeStateInfo {"node1", DesiredNodeStateEnum::eProvisioned});
+
+    const auto activatingStatus = CreateInstanceStatus(
+        "component1", "", 0, UpdateItemTypeEnum::eComponent, "1.0.0", InstanceStateEnum::eActivating);
+    const auto activeStatus = CreateInstanceStatus(
+        "component1", "", 0, UpdateItemTypeEnum::eComponent, "1.0.0", InstanceStateEnum::eActive);
+
+    std::atomic_bool isConnected {false};
+    std::atomic_int  numGetInstances {0};
+
+    // The node reboots to activate the component: the status handler has no statuses of this node until it's
+    // connected again, while the launcher keeps the last known status.
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillRepeatedly(Invoke([&](Array<InstanceStatus>& statuses) -> Error {
+            numGetInstances++;
+
+            statuses.Clear();
+
+            return isConnected ? statuses.PushBack(activeStatus) : ErrorEnum::eNone;
+        }));
+    ON_CALL(mLauncherStatusProviderMock, GetInstancesStatuses(_))
+        .WillByDefault(Invoke([&](Array<InstanceStatus>& statuses) -> Error {
+            statuses.Clear();
+
+            return statuses.PushBack(activatingStatus);
+        }));
+
+    auto err = updateManager->ProcessDesiredStatus(*desiredStatus);
+    EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
+
+    EXPECT_TRUE(WaitForCondition([&]() { return numGetInstances >= 1; }));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    EXPECT_EQ(mStorage.GetState(), UpdateStateEnum::eWaitingActive);
+
+    // The node is connected and reports the component is active: the update is finished.
+    isConnected = true;
+
+    DesiredStatusInstanceListener()->OnInstanceStatusChanged(activeStatus);
+
+    EXPECT_TRUE(WaitForCondition([&]() { return mStorage.GetState() == UpdateStateEnum::eNone; }));
+
+    EXPECT_TRUE(updateManager->Stop().IsNone());
+}
+
+TEST_F(UpdateManagerErrorTest, NewDesiredStatusInterruptsWaitInstancesActive)
+{
+    auto updateManager = CreateAndStartUpdateManager();
+    auto desiredStatus = std::make_unique<DesiredStatus>();
+
+    desiredStatus->mNodes.EmplaceBack(DesiredNodeStateInfo {"node1", DesiredNodeStateEnum::eProvisioned});
+
+    const auto activatingStatus = CreateInstanceStatus(
+        "service1", "subject1", 0, UpdateItemTypeEnum::eService, "1.0.0", InstanceStateEnum::eActivating);
+
+    std::atomic_int numRunInstances {0};
+    std::atomic_int numGetInstances {0};
+
+    // The instance stays activating: the update waits for it until the activation timeout.
+    ON_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
+        .WillByDefault(Invoke([&](Array<InstanceStatus>& statuses) -> Error {
+            numGetInstances++;
+
+            statuses.Clear();
+
+            return statuses.PushBack(activatingStatus);
+        }));
+    ON_CALL(mLauncherMock, RunInstances(_)).WillByDefault(InvokeWithoutArgs([&]() -> Error {
+        numRunInstances++;
+
+        return ErrorEnum::eNone;
+    }));
+
+    // The canceled update doesn't fail the items by the statuses.
+    EXPECT_CALL(mItemStatusProviderMock, SetItemFail(_, _, _)).Times(0);
+
+    auto err = updateManager->ProcessDesiredStatus(*desiredStatus);
+    EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
+
+    EXPECT_TRUE(WaitForCondition([&]() { return numRunInstances == 1 && numGetInstances >= 1; }));
+
+    // The new desired status cancels the update waiting for the instances: the update of the new desired status is
+    // started without waiting for the activation timeout.
+    desiredStatus->mNodes.EmplaceBack(DesiredNodeStateInfo {"node2", DesiredNodeStateEnum::eProvisioned});
+
+    err = updateManager->ProcessDesiredStatus(*desiredStatus);
+    EXPECT_TRUE(err.IsNone()) << "Failed to process desired status: " << tests::utils::ErrorToStr(err);
+
+    EXPECT_TRUE(WaitForCondition([&]() { return numRunInstances == 2; }));
 
     EXPECT_TRUE(updateManager->Stop().IsNone());
 }
@@ -3758,7 +3988,7 @@ TEST_F(UpdateManagerErrorTest, SendFullUnitStatusErrors)
             .WillRepeatedly(Return(failed == FailedStep::eNodeInfo ? ErrorEnum::eFailed : ErrorEnum::eNone));
         EXPECT_CALL(mItemStatusProviderMock, GetItemsStatuses(_))
             .WillRepeatedly(Return(failed == FailedStep::eItemsStatuses ? ErrorEnum::eFailed : ErrorEnum::eNone));
-        EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_))
+        EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
             .WillRepeatedly(Return(failed == FailedStep::eInstancesStatuses ? ErrorEnum::eFailed : ErrorEnum::eNone));
         EXPECT_CALL(mIdentProviderMock, GetSubjects(_))
             .WillRepeatedly(Return(failed == FailedStep::eSubjects ? ErrorEnum::eFailed : ErrorEnum::eNone));
@@ -3786,6 +4016,7 @@ TEST_F(UpdateManagerErrorTest, SendFullUnitStatusErrors)
         Mock::VerifyAndClearExpectations(&mNodeInfoProviderMock);
         Mock::VerifyAndClearExpectations(&mItemStatusProviderMock);
         Mock::VerifyAndClearExpectations(&mLauncherMock);
+        Mock::VerifyAndClearExpectations(&mStatusProviderMock);
         Mock::VerifyAndClearExpectations(&mIdentProviderMock);
         Mock::VerifyAndClearExpectations(&mSenderMock);
     }
@@ -3842,7 +4073,9 @@ TEST_F(UpdateManagerErrorTest, ListenersWhenCloudDisconnected)
     statuses->EmplaceBack(CreateInstanceStatus(
         "item1", "subject1", 0, UpdateItemTypeEnum::eService, "1.0.0", InstanceStateEnum::eActive));
 
-    UnitStatusInstanceListener()->OnInstancesStatusesChanged(*statuses);
+    for (const auto& changedStatus : *statuses) {
+        UnitStatusInstanceListener()->OnInstanceStatusChanged(changedStatus);
+    }
 
     EXPECT_TRUE(updateManager->Stop().IsNone());
 }
@@ -3879,7 +4112,9 @@ TEST_F(UpdateManagerErrorTest, DeltaUnitStatusWithPersistentInstances)
 
     // Delta with persistent instance only: persistent item is added
 
-    UnitStatusInstanceListener()->OnInstancesStatusesChanged(*statuses);
+    for (const auto& changedStatus : *statuses) {
+        UnitStatusInstanceListener()->OnInstanceStatusChanged(changedStatus);
+    }
 
     ASSERT_TRUE(waitStatuses(1));
 
@@ -3900,7 +4135,9 @@ TEST_F(UpdateManagerErrorTest, DeltaUnitStatusWithPersistentInstances)
 
     mItemStatusListener->OnItemStatusChanged(UpdateItemStatus {
         "item1", UpdateItemTypeEnum::eService, "1.0.0", false, ItemStateEnum::eInstalled, ErrorEnum::eNone});
-    UnitStatusInstanceListener()->OnInstancesStatusesChanged(*statuses);
+    for (const auto& changedStatus : *statuses) {
+        UnitStatusInstanceListener()->OnInstanceStatusChanged(changedStatus);
+    }
 
     ASSERT_TRUE(waitStatuses(2));
 
@@ -3924,6 +4161,93 @@ TEST_F(UpdateManagerErrorTest, StartTwiceFails)
 
     auto err = updateManager->Start();
     EXPECT_TRUE(err.Is(ErrorEnum::eWrongState)) << "Unexpected error: " << tests::utils::ErrorToStr(err);
+
+    EXPECT_TRUE(updateManager->Stop().IsNone());
+}
+
+TEST_F(UpdateManagerErrorTest, InstancesOfDisconnectedNodeDontRequireUpdate)
+{
+    auto updateManager = CreateAndStartUpdateManager();
+
+    auto itemsStatuses = std::make_unique<StaticArray<UpdateItemStatus, cMaxNumUpdateItems>>();
+
+    itemsStatuses->EmplaceBack(UpdateItemStatus {
+        "item1", UpdateItemTypeEnum::eService, "1.0.0", false, ItemStateEnum::eInstalled, ErrorEnum::eNone});
+
+    auto launcherStatuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
+
+    launcherStatuses->EmplaceBack(CreateInstanceStatus(
+        "item1", "subject1", 0, UpdateItemTypeEnum::eService, "1.0.0", InstanceStateEnum::eActive));
+
+    ON_CALL(mItemStatusProviderMock, GetItemsStatuses(_))
+        .WillByDefault(DoAll(SetArgReferee<0>(*itemsStatuses), Return(ErrorEnum::eNone)));
+    // The node of the instance is disconnected: the status handler has removed its statuses, while the launcher keeps
+    // the instance scheduled to this node.
+    ON_CALL(mStatusProviderMock, GetAllInstancesStatuses(_)).WillByDefault(Return(ErrorEnum::eNone));
+    ON_CALL(mLauncherStatusProviderMock, GetInstancesStatuses(_))
+        .WillByDefault(DoAll(SetArgReferee<0>(*launcherStatuses), Return(ErrorEnum::eNone)));
+
+    std::atomic_int numSetCerts {0};
+
+    ON_CALL(mImageManagerMock, SetCerts(_, _)).WillByDefault(InvokeWithoutArgs([&]() {
+        numSetCerts++;
+
+        return ErrorEnum::eNone;
+    }));
+
+    EXPECT_CALL(mLauncherMock, RunInstances(_)).Times(0);
+
+    auto desiredStatus = std::make_unique<DesiredStatus>();
+
+    CreateUpdateItemInfo(*desiredStatus, "item1", UpdateItemTypeEnum::eService, "1.0.0");
+    desiredStatus->mInstances.PushBack({"item1", "subject1", 0, 1, {}});
+
+    ProcessAndWait(*updateManager, *desiredStatus);
+
+    EXPECT_EQ(numSetCerts, 0);
+
+    EXPECT_TRUE(updateManager->Stop().IsNone());
+}
+
+TEST_F(UpdateManagerErrorTest, InstanceStatusListenerDoesntWaitForUpdateCheck)
+{
+    auto updateManager = CreateAndStartUpdateManager();
+
+    const auto status = CreateInstanceStatus(
+        "item1", "subject1", 0, UpdateItemTypeEnum::eService, "1.0.0", InstanceStateEnum::eActive);
+
+    std::mutex              mutex;
+    std::condition_variable condVar;
+    bool                    notified       = false;
+    bool                    notifiedInTime = false;
+    std::thread             listenerThread;
+
+    // The update check gets the launcher statuses. The launcher sets the statuses in the status handler with its lock
+    // held, and the status handler notifies the listeners: the listener must not wait for the update check.
+    EXPECT_CALL(mLauncherStatusProviderMock, GetInstancesStatuses(_)).WillOnce(InvokeWithoutArgs([&]() {
+        listenerThread = std::thread([&]() {
+            DesiredStatusInstanceListener()->OnInstanceStatusChanged(status);
+
+            std::lock_guard lock {mutex};
+
+            notified = true;
+            condVar.notify_one();
+        });
+
+        std::unique_lock lock {mutex};
+
+        notifiedInTime = condVar.wait_for(lock, std::chrono::seconds(1), [&]() { return notified; });
+
+        return ErrorEnum::eNone;
+    }));
+
+    auto desiredStatus = std::make_unique<DesiredStatus>();
+
+    ProcessAndWait(*updateManager, *desiredStatus);
+
+    listenerThread.join();
+
+    EXPECT_TRUE(notifiedInTime);
 
     EXPECT_TRUE(updateManager->Stop().IsNone());
 }
@@ -3957,7 +4281,7 @@ TEST_F(UpdateManagerErrorTest, CheckUpdateRequiredGetStatusesErrors)
 
     numSetCerts = 0;
 
-    EXPECT_CALL(mLauncherMock, GetInstancesStatuses(_))
+    EXPECT_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
         .WillOnce(Return(ErrorEnum::eFailed))
         .WillRepeatedly(Return(ErrorEnum::eNone));
 
@@ -3990,9 +4314,9 @@ TEST_F(UpdateManagerErrorTest, RecoverItemsErrors)
 
     ON_CALL(mItemStatusProviderMock, GetItemsStatuses(_))
         .WillByDefault(DoAll(SetArgReferee<0>(*itemsStatuses), Return(ErrorEnum::eNone)));
-    ON_CALL(mLauncherMock, GetInstancesStatuses(_))
+    ON_CALL(mStatusProviderMock, GetAllInstancesStatuses(_))
         .WillByDefault(DoAll(SetArgReferee<0>(*instancesStatuses), Return(ErrorEnum::eNone)));
-    ON_CALL(mLauncherMock, RunInstances(_, _)).WillByDefault(InvokeWithoutArgs([&]() {
+    ON_CALL(mLauncherMock, RunInstances(_)).WillByDefault(InvokeWithoutArgs([&]() {
         numRuns++;
 
         return ErrorEnum::eNone;

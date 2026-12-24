@@ -8,10 +8,12 @@
 #define AOS_CORE_CM_LAUNCHER_LAUNCHER_HPP_
 
 #include <core/cm/alerts/itf/provider.hpp>
+#include <core/cm/statushandler/itf/statushandler.hpp>
 #include <core/cm/storagestate/itf/storagestate.hpp>
 #include <core/cm/unitconfig/itf/nodeconfigprovider.hpp>
 #include <core/common/iamclient/itf/identprovider.hpp>
 #include <core/common/imagemanager/itf/iteminfoprovider.hpp>
+#include <core/common/instancestatusprovider/itf/instancestatusprovider.hpp>
 #include <core/common/ocispec/itf/ocispec.hpp>
 
 #include "itf/envvarhandler.hpp"
@@ -36,6 +38,7 @@ namespace aos::cm::launcher {
  * Launcher class manages lifecycle of service instances.
  */
 class Launcher : public LauncherItf,
+                 public instancestatusprovider::ProviderItf,
                  public InstanceStatusReceiverItf,
                  public EnvVarHandlerItf,
                  private nodeinfoprovider::NodeInfoListenerItf,
@@ -61,6 +64,7 @@ public:
      * @param uidValidator UID validator.
      * @param storage storage interface.
      * @param sender sender interface.
+     * @param statusHandler status handler to set the statuses of unassigned instances.
      * @return Error.
      */
     Error Init(AllocatorItf& allocator, const Config& config, nodeinfoprovider::NodeInfoProviderItf& nodeInfoProvider,
@@ -69,7 +73,7 @@ public:
         storagestate::StorageStateItf& storageState, MonitoringProviderItf& monitorProvider,
         alerts::AlertsProviderItf& alertsProvider, iamclient::IdentProviderItf& identProvider,
         IdentifierPoolValidator gidValidator, IdentifierPoolValidator uidValidator, StorageItf& storage,
-        SenderItf& sender);
+        SenderItf& sender, statushandler::HandlerItf& statusHandler);
 
     /**
      * Starts launcher instance.
@@ -88,16 +92,15 @@ public:
     //
 
     /**
-     * Schedules and run instances.
+     * Schedules and runs instances.
      *
      * @param instances instances info.
-     * @param[out] statuses instances statuses.
      * @return Error.
      */
-    Error RunInstances(const Array<RunInstanceRequest>& instances, Array<InstanceStatus>& statuses) override;
+    Error RunInstances(const Array<RunInstanceRequest>& instances) override;
 
     //
-    // InstanceStatusProviderItf implementation
+    // InstanceStatusProviderItf implementation, used by monitoring.
     //
 
     /**
@@ -141,17 +144,19 @@ private:
 
     void SendRunStatus();
 
-    void UpdateInstanceStatuses();
-    void NotifyInstancesStatusesChanged();
-    void FailActivatingInstances();
+    void  UpdateInstanceStatuses();
+    void  NotifyInstancesStatusesChanged();
+    Error SendScheduledInstances();
+    Error SetUnassignedInstancesStatuses();
+    bool  UpdateFailedNodes(const Array<StaticString<cIDLen>>& resentNodes, const Array<NodeRunError>& failedNodes);
 
-    Error BalanceInstances(UniqueLock<Mutex>& lock, bool rebalance);
+    Error BalanceInstances(bool rebalance);
 
     void ProcessUpdate();
     void WaitProcessUpdates();
     bool ProcessRebalanceRequests();
     bool ProcessOverrideEnvVarsChange();
-    void ResendUpdatedNodesInstances(UniqueLock<Mutex>& lock, bool doRebalance, bool forceResend);
+    void ResendUpdatedNodesInstances(bool doRebalance, bool forceResend);
     void WaitAllNodesConnected(UniqueLock<Mutex>& lock);
 
     void ProcessNotScheduledInstances();
@@ -184,6 +189,7 @@ private:
     MonitoringProviderItf*                                                            mMonitorProvider {};
     alerts::AlertsProviderItf*                                                        mAlertsProvider {};
     SenderItf*                                                                        mSender {};
+    statushandler::HandlerItf*                                                        mStatusHandler {};
     StaticArray<instancestatusprovider::ListenerItf*, cMaxNumInstanceStatusListeners> mInstanceStatusListeners;
 
     // Managers
@@ -200,10 +206,13 @@ private:
     ConditionalVariable                             mProcessUpdatesCondVar;
     bool                                            mDisableProcessUpdates {};
     StaticArray<StaticString<cIDLen>, cMaxNumNodes> mUpdatedNodes;
-    bool                                            mAlertReceived {};
-    bool                                            mIsNodeInfoChanged {};
-    Optional<SubjectArray>                          mNewSubjects;
-    bool                                            mForceRebalance {};
+    // The nodes that failed the run requests since the last balancing: they don't report the statuses of the
+    // instances scheduled to them.
+    StaticArray<NodeRunError, cMaxNumNodes> mFailedNodes;
+    bool                                    mAlertReceived {};
+    bool                                    mIsNodeInfoChanged {};
+    Optional<SubjectArray>                  mNewSubjects;
+    bool                                    mForceRebalance {};
 
     // Override environment variables
     bool mIsOverrideEnvVarsChanged {};

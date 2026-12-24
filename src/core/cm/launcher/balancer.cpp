@@ -25,7 +25,7 @@ void Balancer::Init(AllocatorItf& allocator, InstanceManager& instanceManager, I
     mRunner            = &runner;
 }
 
-Error Balancer::RunInstances(UniqueLock<Mutex>& lock, Array<SharedPtr<Instance>>& instances, bool rebalancing)
+Error Balancer::BalanceInstances(Array<SharedPtr<Instance>>& instances, bool rebalancing)
 {
     if (auto err = PrepareForBalancing(rebalancing); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
@@ -41,13 +41,9 @@ Error Balancer::RunInstances(UniqueLock<Mutex>& lock, Array<SharedPtr<Instance>>
         return AOS_ERROR_WRAP(err);
     }
 
-    // Submit scheduled instances before sending them to nodes.
-    // So status updates expecting by SendScheduledInstances will be assigned to active instances.
+    // Submit scheduled instances before sending them to nodes, so the node statuses received after the run request
+    // are assigned to the active instances.
     if (auto err = mInstanceManager->SubmitScheduledInstances(); !err.IsNone()) {
-        return AOS_ERROR_WRAP(err);
-    }
-
-    if (auto err = mNodeManager->SendScheduledInstances(lock, mInstanceManager->GetActiveInstances()); !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 

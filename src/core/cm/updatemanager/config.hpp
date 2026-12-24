@@ -16,6 +16,8 @@ namespace aos::cm::updatemanager {
  */
 struct Config {
     Duration mUnitStatusSendTimeout;
+    // Non-component instances that are still activating after this timeout are failed.
+    Duration mWaitActiveTimeout {Time::cMinutes * 10};
 
     /**
      * Compares config.
@@ -25,7 +27,8 @@ struct Config {
      */
     friend bool operator==(const Config& lhs, const Config& rhs)
     {
-        return lhs.mUnitStatusSendTimeout == rhs.mUnitStatusSendTimeout;
+        return lhs.mUnitStatusSendTimeout == rhs.mUnitStatusSendTimeout
+            && lhs.mWaitActiveTimeout == rhs.mWaitActiveTimeout;
     };
 
     /**

@@ -18,18 +18,19 @@ Error UpdateManager::Init(AllocatorItf& allocator, const Config& config, iamclie
     iamclient::NodeHandlerItf& nodeHandler, unitconfig::UnitConfigItf& unitConfig,
     nodeinfoprovider::NodeInfoProviderItf& nodeInfoProvider, imagemanager::ImageManagerItf& imageManager,
     common::imagemanager::ItemStatusProviderItf& itemStatusProvider, launcher::LauncherItf& launcher,
+    instancestatusprovider::ProviderItf& launcherStatusProvider, aos::statushandler::ProviderItf& statusProvider,
     cloudconnection::CloudConnectionItf& cloudConnection, SenderItf& sender, StorageItf& storage)
 {
     LOG_DBG() << "Init update manager";
 
-    if (auto err = mDesiredStatusHandler.Init(allocator, nodeHandler, unitConfig, imageManager, itemStatusProvider,
-            launcher, mUnitStatusHandler, storage);
+    if (auto err = mDesiredStatusHandler.Init(allocator, config, nodeHandler, unitConfig, imageManager,
+            itemStatusProvider, launcher, launcherStatusProvider, statusProvider, mUnitStatusHandler, storage);
         !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
     if (auto err = mUnitStatusHandler.Init(allocator, config, identProvider, unitConfig, nodeInfoProvider,
-            itemStatusProvider, launcher, cloudConnection, sender);
+            itemStatusProvider, statusProvider, cloudConnection, sender);
         !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }

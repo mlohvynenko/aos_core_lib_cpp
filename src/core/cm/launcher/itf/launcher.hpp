@@ -7,7 +7,6 @@
 #ifndef AOS_CORE_CM_LAUNCHER_ITF_LAUNCHER_HPP_
 #define AOS_CORE_CM_LAUNCHER_ITF_LAUNCHER_HPP_
 
-#include <core/common/instancestatusprovider/itf/instancestatusprovider.hpp>
 #include <core/common/types/instance.hpp>
 
 #include <core/cm/launcher/itf/types.hpp>
@@ -21,7 +20,7 @@ namespace aos::cm::launcher {
 /**
  * Instance launcher interface.
  */
-class LauncherItf : public instancestatusprovider::ProviderItf {
+class LauncherItf {
 public:
     /**
      * Destructor.
@@ -29,13 +28,15 @@ public:
     virtual ~LauncherItf() = default;
 
     /**
-     * Schedules and run instances.
+     * Schedules and runs instances.
+     *
+     * The instances statuses are provided by the status handler: the nodes report the statuses of the instances
+     * scheduled to them, and the launcher sets the statuses of the instances that are not scheduled to any node.
      *
      * @param instances instances info.
-     * @param[out] statuses instances statuses.
      * @return Error.
      */
-    virtual Error RunInstances(const Array<RunInstanceRequest>& instances, Array<InstanceStatus>& statuses) = 0;
+    virtual Error RunInstances(const Array<RunInstanceRequest>& instances) = 0;
 };
 
 /** @}*/

@@ -12,7 +12,7 @@
 #include <core/common/cloudconnection/itf/cloudconnection.hpp>
 #include <core/common/iamclient/itf/identprovider.hpp>
 #include <core/common/imagemanager/itf/itemstatusprovider.hpp>
-#include <core/common/instancestatusprovider/itf/instancestatusprovider.hpp>
+#include <core/common/statushandler/itf/statushandler.hpp>
 #include <core/common/tools/map.hpp>
 #include <core/common/tools/memory.hpp>
 #include <core/common/tools/optional.hpp>
@@ -32,7 +32,7 @@ namespace aos::cm::updatemanager {
  */
 class UnitStatusHandler : private nodeinfoprovider::NodeInfoListenerItf,
                           private common::imagemanager::ItemStatusListenerItf,
-                          private instancestatusprovider::ListenerItf,
+                          private aos::statushandler::ListenerItf,
                           private iamclient::SubjectsListenerItf,
                           private cloudconnection::ConnectionListenerItf {
 public:
@@ -53,8 +53,8 @@ public:
     Error Init(AllocatorItf& allocator, const Config& config, iamclient::IdentProviderItf& identProvider,
         unitconfig::UnitConfigItf& unitConfig, nodeinfoprovider::NodeInfoProviderItf& nodeInfoProvider,
         common::imagemanager::ItemStatusProviderItf& itemStatusProvider,
-        instancestatusprovider::ProviderItf&         instanceStatusProvider,
-        cloudconnection::CloudConnectionItf& cloudConnection, SenderItf& sender);
+        aos::statushandler::ProviderItf& instanceStatusProvider, cloudconnection::CloudConnectionItf& cloudConnection,
+        SenderItf& sender);
 
     /**
      * Starts unit status handler.
@@ -100,8 +100,8 @@ private:
     void OnItemStatusChanged(const UpdateItemStatus& status) override;
     void OnItemRemovedFromCache(const String& id, const String& version) override;
 
-    // instancestatusprovider::ListenerItf implementation
-    void OnInstancesStatusesChanged(const Array<InstanceStatus>& statuses) override;
+    // aos::statushandler::ListenerItf implementation
+    void OnInstanceStatusChanged(const InstanceStatus& status) override;
 
     // iamclient::SubjectsListenerItf implementation
     void SubjectsChanged(const Array<StaticString<cIDLen>>& subjects) override;
@@ -114,6 +114,7 @@ private:
     void ClearUpdateStatuses();
     void StartTimer();
 
+    Error SubscribeListeners();
     Error SetUnitConfigStatus();
     Error SetNodesInfo();
     Error SetUpdateItemsStatus();
@@ -126,7 +127,7 @@ private:
     unitconfig::UnitConfigItf*                   mUnitConfig {};
     nodeinfoprovider::NodeInfoProviderItf*       mNodeInfoProvider {};
     common::imagemanager::ItemStatusProviderItf* mItemStatusProvider {};
-    instancestatusprovider::ProviderItf*         mInstanceStatusProvider {};
+    aos::statushandler::ProviderItf*             mInstanceStatusProvider {};
     cloudconnection::CloudConnectionItf*         mCloudConnection {};
     SenderItf*                                   mSender {};
 
